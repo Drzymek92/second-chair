@@ -10,8 +10,10 @@ Layout (root = ``Settings.workspace_dir``: ``--workspace`` > ``SECOND_CHAIR_WORK
                 notes.md                 # an .md/.txt original IS its text (stored as UTF-8)
             job.json                     # models.JobSpec: title, languages, requirements,
                                          # accepted questions, plan, template_ref, offer docs
+            job_info.md                  # optional info pack (D26 answers, no candidate data)
             interviews/<YYYY-MM-DD>_<candidate>/   # one D15 session bundle per interview
                 session.json  docs/cv.<ext> [docs/cv.txt]  docs/job_requirements.md
+                docs/job_info.md  docs/cover_letter.<ext>  docs/previous_summary.<ext>
                 transcript.json  report_*.md|html  ...
         templates/<name>.json            # reusable question sets (templates.py, D29)
 
@@ -63,6 +65,15 @@ OFFER_DIR = "offer"
 INTERVIEWS_DIR = "interviews"
 JOB_FILE = "job.json"
 JOB_REQUIREMENTS_DOC = "job_requirements.md"  # folded into Session.job.raw_text (store.DOC_FIELDS)
+# D28 note 11-25 (#2052): the job's optional info pack (D26 company/role answers — not candidate
+# data) lives at ``jobs/<job>/job_info.md`` and is copied into each new interview's
+# ``docs/job_info.md`` (``store.DOC_FIELDS`` folds it into ``Session.job.info_pack``).
+JOB_INFO_FILE = "job_info.md"
+INFO_DOC_STEM = "job_info"
+# Candidate documents an interview may receive next to its CV (D15 docs; candidate data, so only
+# under ``interviews/<…>/docs/``).
+CANDIDATE_DOC_STEMS = ("cover_letter", "previous_summary")
+_DOC_SUFFIXES = (".md", ".txt", ".pdf", ".docx")
 
 SLUG_MAX = 48
 _MAX_SUFFIX = 999
@@ -275,6 +286,101 @@ def offer_text(job_dir: Path) -> str:
     return "\n\n".join(parts)
 
 
+# ── the job's info pack (D26 answers; D28 note 11-25) ───────────────────────────────────────
+
+
+def job_info_text(job_dir: Path) -> str:
+    """The job's info pack (``jobs/<job>/job_info.md``), or "" when it has none."""
+    path = Path(job_dir) / JOB_INFO_FILE
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def set_job_info(job_dir: Path, src: Path | None = None, pasted_text: str | None = None) -> str:
+    """Store (or replace) the job's info pack from a dropped file (MD/TXT/DOCX/PDF, via intake) or
+    pasted text. The text is validated first (``IntakeError``: nothing changes). Returns it."""
+    job_dir = Path(job_dir)
+    load_job(job_dir)  # a real job
+    if (src is None) == (pasted_text is None):
+        raise WorkspaceError("give the info pack as one file or as pasted text")
+    # #2067: a DOCX's Word headings become the pack's "## " sections
+    text = (
+        extract_text(Path(src), headings=True)
+        if src is not None
+        else check_pasted(str(pasted_text))
+    )
+    _write_text_atomic(job_dir / JOB_INFO_FILE, text.strip() + "\n")
+    return text
+
+
+def remove_job_info(job_dir: Path) -> bool:
+    """Remove the job's info pack; True when there was one. Interviews keep their copies."""
+    path = Path(job_dir) / JOB_INFO_FILE
+    if not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
+def copy_job_info(job_dir: Path, interview_dir: Path) -> bool:
+    """Make the interview's ``docs/job_info.md`` the job's current info pack (a job without one →
+    the interview's copy is removed). A pack value folded into ``session.json`` by a cockpit run
+    is cleared, so the file is what the cockpit reads next. True when a pack was copied."""
+    text = job_info_text(job_dir)
+    docs = Path(interview_dir) / DOCS_DIR
+    docs.mkdir(parents=True, exist_ok=True)
+    for old in _doc_files(docs, INFO_DOC_STEM):
+        old.unlink()
+    if text:
+        _write_text_atomic(docs / f"{INFO_DOC_STEM}.md", text)
+    _clear_folded(Path(interview_dir), "job", "info_pack")
+    return bool(text)
+
+
+def interview_info_text(interview_dir: Path) -> str:
+    path = Path(interview_dir) / DOCS_DIR / f"{INFO_DOC_STEM}.md"
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+# ── candidate documents beside the CV (D15 docs; D28 note 11-25) ────────────────────────────
+
+
+def _doc_files(docs: Path, stem: str) -> list[Path]:
+    return [docs / f"{stem}{s}" for s in _DOC_SUFFIXES if (docs / f"{stem}{s}").is_file()]
+
+
+def _clear_folded(interview_dir: Path, obj_name: str, field_name: str) -> None:
+    """A cockpit run saves the bundle with its docs folded in; clear that copy of one field so the
+    replaced document (the file) is what loads next."""
+    path = interview_dir / SESSION_FILE
+    if not path.is_file():
+        return
+    session = load_json(Session, path)
+    obj = getattr(session, obj_name)
+    if getattr(obj, field_name):
+        setattr(obj, field_name, "")
+        save_session(session, interview_dir)
+
+
+def has_document(interview_dir: Path, stem: str) -> bool:
+    return bool(_doc_files(Path(interview_dir) / DOCS_DIR, stem))
+
+
+def set_candidate_doc(interview_dir: Path, kind: str, src: Path) -> OfferDoc:
+    """Add or replace the interview's cover letter / previous-conversation summary. The document
+    is read first (``IntakeError``: the old one stays); then the old files go and the new one is
+    stored as ``docs/<kind>.<ext>`` (+ ``<kind>.txt`` for a PDF/DOCX)."""
+    if kind not in CANDIDATE_DOC_STEMS:
+        raise WorkspaceError(f"unknown document kind {kind!r}")
+    extract_text(Path(src))  # refused → nothing changes
+    docs = Path(interview_dir) / DOCS_DIR
+    docs.mkdir(parents=True, exist_ok=True)
+    for old in _doc_files(docs, kind):
+        old.unlink()
+    doc = store_document(docs, Path(src), stem=kind)
+    _clear_folded(Path(interview_dir), "candidate", kind)
+    return doc
+
+
 # ── interviews ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -306,20 +412,29 @@ def create_interview(
     candidate_name: str,
     date: str | date_cls | None = None,
     cv_file: Path | None = None,
+    candidate_docs: dict[str, Path] | None = None,
 ) -> Path:
     """New D15 bundle ``interviews/<YYYY-MM-DD>_<candidate-slug>/`` built from ``job.json``.
 
     Copies the job's requirements, languages, plan and ``template_ref`` and its questions with
-    state reset; the offer text goes to ``docs/job_requirements.md``; the CV (optional) to
-    ``docs/cv.<ext>`` (+ ``docs/cv.txt`` for a PDF/DOCX). Consent is left empty — the cockpit
-    stays gated until it is filled (D18). Returns the bundle folder."""
+    state reset; the offer text goes to ``docs/job_requirements.md``; the job's info pack (when it
+    has one) to ``docs/job_info.md``; the CV (optional) to ``docs/cv.<ext>`` (+ ``docs/cv.txt`` for
+    a PDF/DOCX); ``candidate_docs`` (``cover_letter`` / ``previous_summary`` → file) next to it.
+    Every document is read BEFORE the folder exists, so a refused one creates nothing. Consent is
+    left empty — the cockpit stays gated until it is filled (D18). Returns the bundle folder."""
     job_dir = Path(job_dir)
     if not candidate_name.strip():
         raise WorkspaceError("an interview needs a candidate name")
     spec = load_job(job_dir)
     day = _parse_date(date)
+    extra = dict(candidate_docs or {})
+    for kind in extra:
+        if kind not in CANDIDATE_DOC_STEMS:
+            raise WorkspaceError(f"unknown document kind {kind!r}")
     if cv_file is not None:
         extract_text(Path(cv_file))  # fail before any folder exists
+    for path in extra.values():
+        extract_text(Path(path))
     max_len = len(day) + 1 + SLUG_MAX
     base = f"{day}_{slugify(candidate_name, fallback='candidate')}"
     folder = _unique_dir(job_dir / INTERVIEWS_DIR, base, max_len)
@@ -329,9 +444,14 @@ def create_interview(
         docs.mkdir()
         if cv_file is not None:
             store_document(docs, Path(cv_file), stem="cv")
+        for kind, path in extra.items():
+            store_document(docs, Path(path), stem=kind)
         job_text = offer_text(job_dir)
         if job_text:
             _write_text_atomic(docs / JOB_REQUIREMENTS_DOC, job_text + "\n")
+        info = job_info_text(job_dir)
+        if info:
+            _write_text_atomic(docs / f"{INFO_DOC_STEM}.md", info)
         session = Session(
             id=folder.name,
             created_at=now_iso(),

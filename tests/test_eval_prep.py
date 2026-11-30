@@ -137,6 +137,8 @@ def test_recording_chat_records_each_call_and_delegates() -> None:
     chat.complete("abc", system="s")
     chat.complete("abcdef")
     assert [c["input_tokens"] for c in chat.calls] == [3, 6]
+    assert [c["answer_chars"] for c in chat.calls] == [2, 2]  # #2047: len("{}")
+    assert ev.stats_row(None, chat.calls)["answer_chars"] == [2, 2]
     assert chat.context_window == 4096 and chat.model_name == "m"
 
 
@@ -165,6 +167,16 @@ def test_unlinked_questions_and_nice_lines_without_requirement() -> None:
     assert ev.nice_lines_without_requirement(d, offer) == ["dbt"]
     assert ev.score_draft(d, offer)["nice_missing"] == ["dbt"]
     assert ev.score_draft(d)["nice_missing"] == []  # no offer → not scored
+
+
+def test_prep_thinking_flag_becomes_a_settings_override() -> None:
+    """#2047: --prep-thinking/--no-prep-thinking → prep_thinking; omitted → None (env/default)."""
+    import argparse
+
+    ns = argparse.Namespace(prep_profile=None, model=None, prep_thinking=False)
+    assert ev.eval_overrides(ns)["prep_thinking"] is False
+    ns.prep_thinking = None
+    assert ev.eval_overrides(ns)["prep_thinking"] is None
 
 
 def test_main_rejects_unknown_offer(tmp_path: Path) -> None:

@@ -173,3 +173,53 @@ def test_weighted_fit_score_excludes_not_probed() -> None:
 def test_language_assessment_carries_the_fixed_disclaimer() -> None:
     la = loads(LanguageAssessment, dumps(LanguageAssessment("en", "B2")))
     assert la.disclaimer == LANGUAGE_DISCLAIMER
+
+
+# ── #2059 ask_language (D15 note 11-25) ─────────────────────────────────────────────────────
+
+PL_EN = Languages(primary="pl", secondary="en", assess_language="en")
+
+
+def _bilingual(**kw) -> Question:
+    return Question(
+        id="q1", text={"pl": "Opowiedz o zespole", "en": "Tell me about the team"}, **kw
+    )
+
+
+def test_ask_language_round_trips_and_old_files_load_with_the_default() -> None:
+    q = _bilingual(ask_language="en")
+    assert to_dict(q)["ask_language"] == "en"
+    assert loads(Question, dumps(q)) == q
+    old = {"id": "q1", "text": {"pl": "Opowiedz o zespole"}}  # a file older than the field
+    assert from_dict(Question, old).ask_language == ""
+    s = loads(Session, dumps(_session()))  # whole bundle still loads, schema stays v1
+    assert all(x.ask_language == "" for x in s.questions) and s.schema_version == 1
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        ({}, "pl"),  # absent → primary
+        ({"assesses_language": True}, "en"),  # language check → the assessed language
+        ({"ask_language": "en"}, "en"),  # explicit wins
+        ({"ask_language": "pl", "assesses_language": True}, "pl"),  # explicit wins over the rule
+        ({"ask_language": "de"}, "pl"),  # not a session language → default rule, never an error
+    ],
+)
+def test_ask_in_rule(kw: dict, expected: str) -> None:
+    assert _bilingual(**kw).ask_in(PL_EN) == expected
+
+
+def test_ask_in_without_an_assessed_language_is_primary() -> None:
+    langs = Languages(primary="pl", secondary="en")  # nothing assessed
+    assert _bilingual(assesses_language=True).ask_in(langs) == "pl"
+
+
+def test_wordings_for_asking_put_the_ask_language_first() -> None:
+    assert [lang for lang, _ in _bilingual(ask_language="en").wordings_for_asking(PL_EN)] == [
+        "en",
+        "pl",
+    ]
+    assert [lang for lang, _ in _bilingual().wordings_for_asking(PL_EN)] == ["pl", "en"]
+    only_en = Question(id="q4", text={"en": "Describe…"}, assesses_language=True)
+    assert only_en.wordings_for_asking(PL_EN) == [("en", "Describe…")]  # no empty Polish entry

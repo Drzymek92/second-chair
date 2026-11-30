@@ -26,6 +26,7 @@ opt-in ``OLLAMA_REASONING_EFFORT=none`` turns thinking off; unset, nothing extra
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import time
@@ -33,7 +34,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .config import Settings
+from .config import DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_CHAT_MODEL, Settings
 from .models import Profile
 
 logger = logging.getLogger("recruiter_copilot.llm")
@@ -214,6 +215,18 @@ def _ollama_json(url: str, body: dict | None = None, timeout: float = 10.0) -> d
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
+def local_model_reachable(settings: Settings, timeout: float = 1.5) -> bool:
+    """Does the local Ollama answer at all? One bounded GET of its model list (``/api/tags``):
+    no prompt, no model load. Never raises — any failure is "not reachable" (#2048: the job
+    page's hint that an api run's CV questions then need the tick)."""
+    root = settings.ollama_base_url.rstrip("/").removesuffix("/v1")
+    try:
+        _ollama_json(f"{root}/api/tags", timeout=timeout)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _with_tag(model: str) -> str:
     return model if ":" in model else f"{model}:latest"
 
@@ -303,7 +316,7 @@ class OpenAIChatProvider(_OpenAICompatibleProvider):
             settings,
             base_url=settings.openai_base_url,
             token=settings.openai_api_key,
-            model=settings.openai_chat_model or "gpt-4o-mini",
+            model=settings.openai_chat_model or DEFAULT_OPENAI_CHAT_MODEL,
             label="openai-compatible",
         )
 
@@ -322,7 +335,7 @@ class AnthropicChatProvider:
         if not settings.anthropic_api_key:
             raise ChatError("the Anthropic provider needs ANTHROPIC_API_KEY")
         self.settings = settings
-        self.model_name = settings.anthropic_model or "claude-sonnet-5"
+        self.model_name = settings.anthropic_model or DEFAULT_ANTHROPIC_MODEL
         self.name = f"anthropic:{self.model_name}"
 
     def complete(
@@ -362,3 +375,27 @@ def build_chat_provider(settings: Settings) -> ChatProvider:
             return AnthropicChatProvider(settings)
         return OpenAIChatProvider(settings)
     return OllamaProvider(settings)
+
+
+def build_prep_chat_provider(settings: Settings, use_api: bool) -> ChatProvider:
+    """D29 drafting's provider (D12 amendment 11-26): ``use_api`` picks the api provider (with
+    ``PREP_CHAT_MODEL`` when set) or the local one, whatever ``PROFILE`` says. It goes through
+    ``build_chat_provider`` on a copy of the settings, so the providers, their env-only keys and
+    their checks are the D12 ones; live STT, the matcher and analysis never call this.
+    ``use_api`` without a key → ``ChatError`` (nothing is sent)."""
+    if use_api and not settings.api_key_present():
+        raise ChatError(
+            "drafting with the API needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment"
+        )
+    changes: dict[str, object] = {"profile": Profile.API if use_api else Profile.LOCAL}
+    if use_api and settings.prep_chat_model:
+        field_name = "anthropic_model" if settings.anthropic_api_key else "openai_chat_model"
+        changes[field_name] = settings.prep_chat_model
+    if changes["profile"] is settings.profile and len(changes) == 1:
+        chat = build_chat_provider(settings)
+    else:
+        chat = build_chat_provider(dataclasses.replace(settings, **changes))  # type: ignore[arg-type]
+    # #2047 (opt-in, PREP_THINKING=off): local drafts with qwen3's thinking off. Default: unchanged.
+    if not use_api and not settings.prep_thinking and isinstance(chat, OllamaProvider):
+        return chat.without_thinking()
+    return chat

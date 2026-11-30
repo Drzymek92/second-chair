@@ -67,6 +67,11 @@ DEFAULT_WORKSPACE = "~/SecondChair"
 # Accepted OLLAMA_REASONING_EFFORT values (#2012). "" = do not send the parameter (model default).
 REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high"})
 
+# The api profile's chat models when OPENAI_CHAT_MODEL / ANTHROPIC_MODEL are unset (D12); one
+# source for llm.py's providers and the prep picker's label (D12 amendment 11-26).
+DEFAULT_OPENAI_CHAT_MODEL = "gpt-4o-mini"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"  # #2048: the id a real run (11-26) worked with
+
 
 class SettingsError(ValueError):
     """A setting is invalid (bad profile, non-loopback host, missing key for the api profile)."""
@@ -124,6 +129,27 @@ class Settings:
     # seeds-only prompt is what recovers "Sam". Left as an opt-in for further exploration only.
     stt_bias_include_vocab: bool = False
 
+    # --- short-segment context + per-role model (#2063) — every one opt-in, default OFF ---
+    # With all of these at their defaults the live decode is byte-for-byte the pre-#2063 path.
+    # Context: prime a segment's decode with the tail of the SAME role's previous line (never the
+    # other role's; only when that line was in the language being decoded), merged after the #976
+    # bias prompt. Applied to segments shorter than ``stt_context_max_seconds`` (0 = every one).
+    stt_context_prompt: bool = False
+    stt_context_max_chars: int = 100  # tail kept from the previous line (cut at a word boundary)
+    stt_context_max_seconds: float = 10.0
+    # Model per role: empty = ``stt_model``. A different name loads a second model (both resident).
+    stt_model_interviewer: str = ""
+    stt_model_candidate: str = ""
+    # Short or unsure segments in a bilingual session (#2063; D20 floor/primary rule untouched when
+    # off). A segment is "unsure" when shorter than ``stt_language_unsure_seconds`` OR its vote is
+    # below ``stt_language_unsure_prob``. ``sticky``: an unsure segment keeps its role's previous
+    # language unless the vote reaches ``stt_language_sticky_override_prob``. ``rescore``: an unsure
+    # segment is decoded in both session languages and the higher avg_logprob wins.
+    stt_language_unsure_mode: str = "off"  # off | sticky | rescore
+    stt_language_unsure_seconds: float = 6.0
+    stt_language_unsure_prob: float = 0.9
+    stt_language_sticky_override_prob: float = 0.98
+
     # --- api profile (announced, SI1) ---
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
@@ -131,6 +157,18 @@ class Settings:
     openai_stt_model: str = ""
     anthropic_api_key: str = ""
     anthropic_model: str = ""
+
+    # --- interview prep (D12 amendment 11-26, #2055) ---
+    # Prep's own profile: None = follow ``profile``. Live STT, the live matcher and analysis keep
+    # following ``profile``; only D29 drafting reads this. ``api`` reuses the api providers above
+    # and their env-only keys. ``prep_chat_model`` = the API model prep drafts with (empty = the
+    # api profile's own OPENAI_CHAT_MODEL / ANTHROPIC_MODEL); the local prep model is OLLAMA_MODEL.
+    prep_profile: Profile | None = None
+    prep_chat_model: str = ""
+    # #2047 (opt-in): False drafts LOCAL prep through ``OllamaProvider.without_thinking()``
+    # (``reasoning_effort: "none"``). True (the default) sends exactly the request it sent before.
+    # The api prep profile ignores it. Env PREP_THINKING=on|off, CLI --prep-thinking/--no-….
+    prep_thinking: bool = True
 
     # --- privacy (D18) ---
     keep_audio: bool = False
@@ -163,6 +201,13 @@ class Settings:
     segment_preroll_seconds: float = 0.4
     segment_carryover_seconds: float = 1.5
     segment_min_speech_seconds: float = 0.5
+    # #2063 (live only, opt-in): a closed segment shorter than this is HELD and joined to the same
+    # role's next segment when that one starts within ``segment_merge_max_gap_seconds``; a held
+    # segment is released alone after ``segment_merge_max_wait_seconds`` (the worst-case latency
+    # it adds) or as soon as no speech has resumed within the gap. 0 = off (the default).
+    segment_merge_short_seconds: float = 0.0
+    segment_merge_max_gap_seconds: float = 1.5
+    segment_merge_max_wait_seconds: float = 8.0
 
     # --- language handling (D20) ---
     stt_beam_size: int = 5
@@ -217,6 +262,27 @@ class Settings:
 
     def data_leaves_machine(self) -> bool:
         return self.profile is Profile.API
+
+    # --- interview prep (D12 amendment 11-26) ---
+    def api_key_present(self) -> bool:
+        """An api provider key is in the environment (the job page's "Draft with" picker)."""
+        return bool(self.openai_api_key or self.anthropic_api_key)
+
+    def effective_prep_profile(self) -> Profile:
+        """Prep's profile: ``PREP_PROFILE`` when set, else the runtime ``PROFILE``."""
+        return self.prep_profile if self.prep_profile is not None else self.profile
+
+    def prep_api_provider_name(self) -> str:
+        """The provider an api prep run talks to (same choice as ``build_chat_provider``)."""
+        return "anthropic" if self.anthropic_api_key else "openai-compatible"
+
+    def prep_api_model(self) -> str:
+        """The model an api prep run drafts with: ``PREP_CHAT_MODEL``, else the api default."""
+        if self.prep_chat_model:
+            return self.prep_chat_model
+        if self.anthropic_api_key:
+            return self.anthropic_model or DEFAULT_ANTHROPIC_MODEL
+        return self.openai_chat_model or DEFAULT_OPENAI_CHAT_MODEL
 
     def redacted(self) -> dict[str, Any]:
         """For logs and the UI: every field, secrets replaced by ``set``/``unset``."""
@@ -277,6 +343,24 @@ class Settings:
             raise SettingsError(
                 f"STT_CODESWITCH_MODE={self.stt_codeswitch_mode!r} must be split, rescore or off"
             )
+        if self.stt_language_unsure_mode not in {"off", "sticky", "rescore"}:
+            raise SettingsError(
+                f"STT_LANGUAGE_UNSURE_MODE={self.stt_language_unsure_mode!r} must be off, sticky "
+                "or rescore"
+            )
+        for name in ("stt_language_unsure_prob", "stt_language_sticky_override_prob"):
+            if not (0.0 <= getattr(self, name) <= 1.0):
+                raise SettingsError(f"{name.upper()}={getattr(self, name)} must be within 0..1")
+        for name in (
+            "stt_context_max_chars",
+            "stt_context_max_seconds",
+            "stt_language_unsure_seconds",
+            "segment_merge_short_seconds",
+            "segment_merge_max_gap_seconds",
+            "segment_merge_max_wait_seconds",
+        ):
+            if getattr(self, name) < 0:
+                raise SettingsError(f"{name.upper()}={getattr(self, name)} must be >= 0")
         if self.matcher_route not in {"lexical", "llm", "hybrid", "off"}:
             raise SettingsError(
                 f"MATCHER_ROUTE={self.matcher_route!r} must be lexical, llm, hybrid or off"
@@ -295,6 +379,45 @@ class Settings:
                 "PROFILE=api needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment "
                 "(the key is never stored). Use PROFILE=local to run without any key."
             )
+        if self.prep_profile is Profile.API and not self.api_key_present():
+            raise SettingsError(
+                "PREP_PROFILE=api needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment "
+                "(the key is never stored). Use PREP_PROFILE=local to draft interview prep "
+                "without any key."
+            )
+
+
+# #2063's opt-in STT settings, also ``serve`` flags (#2048 F5): the flag is the env name in
+# kebab case (STT_CONTEXT_PROMPT → --stt-context-prompt), same precedence (CLI > env > config >
+# default), same defaults. The workspace home passes the effective values to each cockpit child.
+STT_SERVE_FIELDS = (
+    "stt_context_prompt",
+    "stt_context_max_chars",
+    "stt_context_max_seconds",
+    "stt_model_interviewer",
+    "stt_model_candidate",
+    "stt_language_unsure_mode",
+    "stt_language_unsure_seconds",
+    "stt_language_unsure_prob",
+    "stt_language_sticky_override_prob",
+    "segment_merge_short_seconds",
+    "segment_merge_max_gap_seconds",
+    "segment_merge_max_wait_seconds",
+)
+
+
+def stt_flag_args(settings: Settings) -> list[str]:
+    """``settings``' EFFECTIVE #2063 STT values as ``serve`` flags (bools as ``--x`` /
+    ``--no-x``), so a cockpit child never disagrees with the workspace home that opened it."""
+    out: list[str] = []
+    for name in STT_SERVE_FIELDS:
+        flag = "--" + name.replace("_", "-")
+        value = getattr(settings, name)
+        if isinstance(value, bool):
+            out.append(flag if value else "--no-" + flag[2:])
+        else:
+            out += [flag, str(value)]
+    return out
 
 
 # Environment variable → field. Kept explicit so the .env.example and this table can be diffed.
@@ -312,12 +435,27 @@ ENV_MAP: dict[str, str] = {
     "STT_BIAS_PROMPT": "stt_bias_prompt",
     "STT_BIAS_MAX_CHARS": "stt_bias_max_chars",
     "STT_BIAS_INCLUDE_VOCAB": "stt_bias_include_vocab",
+    "STT_CONTEXT_PROMPT": "stt_context_prompt",  # #2063 (opt-in)
+    "STT_CONTEXT_MAX_CHARS": "stt_context_max_chars",
+    "STT_CONTEXT_MAX_SECONDS": "stt_context_max_seconds",
+    "STT_MODEL_INTERVIEWER": "stt_model_interviewer",
+    "STT_MODEL_CANDIDATE": "stt_model_candidate",
+    "STT_LANGUAGE_UNSURE_MODE": "stt_language_unsure_mode",
+    "STT_LANGUAGE_UNSURE_SECONDS": "stt_language_unsure_seconds",
+    "STT_LANGUAGE_UNSURE_PROB": "stt_language_unsure_prob",
+    "STT_LANGUAGE_STICKY_OVERRIDE_PROB": "stt_language_sticky_override_prob",
+    "SEGMENT_MERGE_SHORT_SECONDS": "segment_merge_short_seconds",
+    "SEGMENT_MERGE_MAX_GAP_SECONDS": "segment_merge_max_gap_seconds",
+    "SEGMENT_MERGE_MAX_WAIT_SECONDS": "segment_merge_max_wait_seconds",
     "OPENAI_API_KEY": "openai_api_key",
     "OPENAI_BASE_URL": "openai_base_url",
     "OPENAI_CHAT_MODEL": "openai_chat_model",
     "OPENAI_STT_MODEL": "openai_stt_model",
     "ANTHROPIC_API_KEY": "anthropic_api_key",
     "ANTHROPIC_MODEL": "anthropic_model",
+    "PREP_PROFILE": "prep_profile",  # D12 amendment 11-26: empty = follow PROFILE
+    "PREP_CHAT_MODEL": "prep_chat_model",
+    "PREP_THINKING": "prep_thinking",  # #2047 opt-in: off = local drafts with thinking off
     "KEEP_AUDIO": "keep_audio",
     "SESSIONS_DIR": "sessions_dir",
     "SECOND_CHAIR_WORKSPACE": "workspace_dir",  # D28
@@ -355,6 +493,7 @@ _INT_FIELDS = frozenset(
         "stt_beam_size",
         "stt_codeswitch_min_windows",
         "stt_bias_max_chars",
+        "stt_context_max_chars",
         "ollama_context_tokens",
     }
 )
@@ -376,16 +515,25 @@ _FLOAT_FIELDS = frozenset(
         "stt_codeswitch_window_seconds",
         "stt_codeswitch_hop_seconds",
         "stt_codeswitch_min_seconds",
+        "stt_context_max_seconds",
+        "stt_language_unsure_seconds",
+        "stt_language_unsure_prob",
+        "stt_language_sticky_override_prob",
+        "segment_merge_short_seconds",
+        "segment_merge_max_gap_seconds",
+        "segment_merge_max_wait_seconds",
     }
 )
 _BOOL_FIELDS = frozenset(
     {
         "keep_audio",
+        "stt_context_prompt",
         "stt_detect_language",
         "stt_bias_prompt",
         "stt_bias_include_vocab",
         "ollama_reset_before_analyse",
         "analyse_second_pass",
+        "prep_thinking",
     }
 )
 
@@ -400,6 +548,13 @@ def _coerce(name: str, raw: Any) -> Any:
             return raw if isinstance(raw, Profile) else Profile(str(raw).strip().lower())
         except ValueError as e:
             raise SettingsError(f"PROFILE={raw!r} must be 'local' or 'api'") from e
+    if name == "prep_profile":
+        try:
+            return raw if isinstance(raw, Profile) else Profile(str(raw).strip().lower())
+        except ValueError as e:
+            raise SettingsError(
+                f"PREP_PROFILE={raw!r} must be 'local' or 'api' (or empty: follow PROFILE)"
+            ) from e
     if name in _BOOL_FIELDS:
         return raw if isinstance(raw, bool) else str(raw).strip().lower() in _TRUE
     if name in _INT_FIELDS:

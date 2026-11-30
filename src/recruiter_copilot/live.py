@@ -30,13 +30,17 @@ import bisect
 import contextvars
 import json
 import logging
+import os
 import threading
 import time
+import wave
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, TypeVar
 
-from .audio import BYTES_PER_SAMPLE, ChannelGate, Segment, VadSegmenter
+from .audio import BYTES_PER_SAMPLE, ChannelGate, Segment, ShortSegmentMerger, VadSegmenter
 from .config import Settings
 from .models import Session, Speaker, TranscriptLine
 from .stt import LanguagePolicy, SttProvider, transcribe_segments
@@ -51,6 +55,9 @@ PCM_FORMAT = "pcm16"
 # #1003: silence left between a prior capture's last line and the first second of a new serve
 # process's live clock, so a cross-process 2nd capture lands strictly AFTER the saved transcript.
 CAPTURE_GAP_SECONDS = 1.0
+# #2053 (SI3, D18): with KEEP_AUDIO=1 each role's raw stream is kept in the bundle under this folder
+KEPT_AUDIO_DIR = "audio"
+PART_SUFFIX = ".part"
 
 
 class LiveProtocolError(ValueError):
@@ -147,6 +154,9 @@ class RoleStream:
         self.offset = offset
         self.gate = ChannelGate(settings, role.value, vad=vad)
         self.segmenter = VadSegmenter(settings)
+        # #2063 (opt-in): None unless SEGMENT_MERGE_SHORT_SECONDS > 0 — then short segments of
+        # THIS role wait (bounded) to join this role's next segment.
+        self.merger = ShortSegmentMerger.from_settings(settings)
         self.accumulator = FrameAccumulator(frame_bytes(settings))
         self.frame_samples = int(settings.sample_rate * settings.vad_frame_ms / 1000)
         self.samples = 0
@@ -175,12 +185,21 @@ class RoleStream:
             self.segments += 1
         return segment
 
+    def _merged(self, segment: Segment | None) -> list[Segment]:
+        """#2063: route one frame's outcome through the short-segment merger (when it is on)."""
+        assert self.merger is not None
+        if segment is not None:
+            return self.merger.offer(segment, self.clock)
+        return self.merger.tick(self.clock, self.segmenter.in_speech)
+
     def push(self, chunk: bytes) -> list[Segment]:
         """Feed one binary websocket message; returns every segment that closed because of it."""
         out: list[Segment] = []
         for frame in self.accumulator.push(chunk):
             segment = self._push_frame(frame)
-            if segment is not None:
+            if self.merger is not None:
+                out.extend(self._merged(segment))
+            elif segment is not None:
                 out.append(segment)
         return out
 
@@ -190,12 +209,19 @@ class RoleStream:
         tail = self.accumulator.flush()
         if tail is not None:
             segment = self._push_frame(tail)
-            if segment is not None:
+            if self.merger is not None:
+                out.extend(self._merged(segment))
+            elif segment is not None:
                 out.append(segment)
         final = self.segmenter.flush(self.clock)
         if final is not None:
             self.segments += 1
-            out.append(final)
+            if self.merger is not None:
+                out.extend(self.merger.offer(final, self.clock))
+            else:
+                out.append(final)
+        if self.merger is not None:
+            out.extend(self.merger.flush(self.clock))
         return out
 
     def view(self) -> dict[str, Any]:
@@ -282,6 +308,89 @@ def live_view(
     }
 
 
+# ── #2053: KEEP_AUDIO=1 keeps each role's raw stream as a WAV in the bundle (SI3, D18) ─────────
+
+
+def kept_audio_path(audio_dir: Path, role: str, started: datetime) -> Path:
+    """``<audio_dir>/<role>_<capture-start-UTC>.wav`` — a name no earlier capture holds.
+
+    A second capture (D25) gets a new timestamp; two in the same second get ``-2``, ``-3``…, so a
+    kept file is never overwritten (neither a finished ``.wav`` nor a crashed ``.wav.part``)."""
+    stamp = started.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = f"{role}_{stamp}"
+    name, n = base, 1
+    while (audio_dir / f"{name}.wav").exists() or (audio_dir / f"{name}.wav{PART_SUFFIX}").exists():
+        n += 1
+        name = f"{base}-{n}"
+    return audio_dir / f"{name}.wav"
+
+
+class KeptAudio:
+    """One role's PCM16 frames exactly as received, written incrementally to ``<name>.wav.part``.
+
+    Mono, 16-bit, ``sample_rate`` (stdlib ``wave``). Every chunk is written, the RIFF/data sizes
+    are patched (``wave.writeframes``) and the file is flushed, so a process that dies mid-call
+    leaves a ``.wav.part`` that ``wave`` reads with every chunk up to the last one received (no
+    fsync: a power loss can lose what the OS had not written back). ``finalize`` closes the header
+    and renames to ``.wav`` — no waiting, so it fits inside any shutdown bound. A write error (disk
+    full) is logged once and stops keeping (``failed`` + ``error``); the live transcript is never
+    interrupted by it — ``LiveCapture`` then stops keeping that role and says so (#2068).
+    """
+
+    def __init__(self, path: Path, sample_rate: int) -> None:
+        self.path = path
+        self.part = path.with_name(path.name + PART_SUFFIX)
+        self.sample_rate = sample_rate
+        self.bytes = 0
+        self.closed = False
+        self.failed = False
+        self.error: OSError | None = None  # #2068: the write error that stopped keeping
+        self._file = self.part.open("xb")  # exclusive: never truncate another capture's file
+        self._wav = wave.open(self._file, "wb")
+        self._wav.setnchannels(1)
+        self._wav.setsampwidth(BYTES_PER_SAMPLE)
+        self._wav.setframerate(sample_rate)
+
+    @property
+    def samples(self) -> int:
+        return self.bytes // BYTES_PER_SAMPLE
+
+    def write(self, chunk: bytes) -> None:
+        if self.closed or self.failed or not chunk:
+            return
+        try:
+            self._wav.writeframes(chunk)
+            self._file.flush()
+        except OSError as e:
+            self.failed, self.error = True, e
+            logger.exception(
+                "KEEP_AUDIO: could not write %s — this role's audio stops here", self.part
+            )
+            return
+        self.bytes += len(chunk)
+
+    def finalize(self) -> Path | None:
+        """Close the WAV header and rename ``.part`` → ``.wav``; idempotent. Returns the final path
+        (``None`` when already finalized, or when the close/rename failed — the ``.part`` stays)."""
+        if self.closed:
+            return None
+        self.closed = True
+        try:
+            self._wav.close()  # patches the header sizes; does not close a file it did not open
+            self._file.close()
+            os.replace(self.part, self.path)  # the name was unique when the .part was created
+        except OSError:
+            logger.exception("KEEP_AUDIO: could not finalize %s", self.part)
+            return None
+        logger.info(
+            "KEEP_AUDIO: kept %s (%.1f s, %d samples)",
+            self.path.name,
+            self.samples / self.sample_rate,
+            self.samples,
+        )
+        return self.path
+
+
 # ── asyncio coordinator (owns the streams, the decode queue, the STT worker) ─────────────────
 
 
@@ -356,8 +465,17 @@ class LiveCapture:
         on_line: OnLine,
         vad: object | None = None,
         clock_base: Callable[[], float] | None = None,
+        audio_dir: Path | None = None,
     ) -> None:
         self.settings = settings
+        # #2053 (SI3): set only when KEEP_AUDIO is on AND the cockpit is bound to a bundle. None =
+        # nothing is written (the default). The folder is created on the first opened stream.
+        self.audio_dir = audio_dir
+        self.kept: dict[str, KeptAudio] = {}  # role → the WAV this role's open stream writes
+        self.kept_files: list[Path] = []  # finalized .wav files, in close order
+        # #2068: role → why its audio is no longer kept (a WAV open/write failed). That role is
+        # not kept again in this process; capture and transcript go on; the snapshot says so.
+        self.kept_stopped: dict[str, dict[str, Any]] = {}
         # #1003: read ONCE, when this process's live clock starts (the first ``open_stream``), so
         # a re-Start within the same process — or this process's own persist having written
         # transcript.json in between — never re-seeds or double-shifts the clock.
@@ -435,7 +553,58 @@ class LiveCapture:
         stream = RoleStream(role, self.settings, offset=offset, vad=self.vad)
         stream.connected = True
         self.streams[role.value] = stream
+        self._open_kept(role.value)
         return stream
+
+    @property
+    def keep_audio(self) -> bool:
+        return self.audio_dir is not None
+
+    def _open_kept(self, role_name: str) -> None:
+        """#2053: a NEW WAV for this capture of ``role_name`` (a 2nd capture never overwrites)."""
+        if self.audio_dir is None:
+            return
+        self._finalize_kept(role_name)  # a re-open without a close: finish the previous file
+        if role_name in self.kept_stopped:  # #2068: stopped after a failure — stays stopped
+            return
+        try:
+            self.audio_dir.mkdir(exist_ok=True)
+            path = kept_audio_path(self.audio_dir, role_name, datetime.now(timezone.utc))
+            self.kept[role_name] = KeptAudio(path, self.settings.sample_rate)
+        except OSError as e:
+            logger.exception(
+                "KEEP_AUDIO: could not open a WAV for %s in %s", role_name, self.audio_dir
+            )
+            self._stop_keeping(role_name, e)
+
+    def _stop_keeping(self, role_name: str, error: OSError | None) -> None:
+        """#2068: a WAV open/write failed — stop keeping this role's audio (what was written is
+        finalized), record why for the snapshot, and leave the capture running."""
+        self._finalize_kept(role_name)
+        reason = (error.strerror or str(error)) if error is not None else "write failed"
+        self.kept_stopped[role_name] = {
+            "role": role_name,
+            "reason": reason,
+            "errno": getattr(error, "errno", None),
+        }
+        logger.warning(
+            "KEEP_AUDIO: no longer keeping the %s audio (%s) — the live capture goes on",
+            role_name,
+            reason,
+        )
+
+    def _finalize_kept(self, role_name: str) -> Path | None:
+        kept = self.kept.pop(role_name, None)
+        if kept is None:
+            return None
+        path = kept.finalize()
+        if path is not None:
+            self.kept_files.append(path)
+        return path
+
+    def finalize_audio(self) -> list[Path]:
+        """#2053: finalize every still-open kept WAV (shutdown). No waiting — header + rename."""
+        return [p for p in (self._finalize_kept(r) for r in list(self.kept)) if p is not None]
 
     @property
     def total_audio_seconds(self) -> float:
@@ -450,7 +619,13 @@ class LiveCapture:
 
     async def feed(self, role_name: str, chunk: bytes) -> int:
         """One binary frame from the browser → segments queued for decode; returns how many."""
-        stream = self.streams[parse_role(role_name).value]
+        role = parse_role(role_name).value
+        stream = self.streams[role]
+        kept = self.kept.get(role)
+        if kept is not None and len(chunk) % BYTES_PER_SAMPLE == 0:  # odd: push refuses it below
+            kept.write(chunk)  # #2053: exactly as received, before gating/segmentation
+            if kept.failed:  # #2068: not only logged — stop keeping, say so, capture goes on
+                self._stop_keeping(role, kept.error)
         segments = stream.push(chunk)
         for segment in segments:
             await self.queue.put(segment)
@@ -460,9 +635,11 @@ class LiveCapture:
 
     async def close_stream(self, role_name: str) -> int:
         """End of a role's socket: flush its last segment(s) into the queue; returns how many."""
-        stream = self.streams.get(parse_role(role_name).value)
+        role = parse_role(role_name).value
+        stream = self.streams.get(role)
         if stream is None:
             return 0
+        self._finalize_kept(role)  # #2053: Stop / disconnect → this capture's WAV is complete
         segments = stream.flush()
         stream.connected = False
         for segment in segments:
@@ -550,4 +727,7 @@ class LiveCapture:
         view = live_view(self.streams, self.queue.qsize(), self.lines, provider)
         view["decode_errors"] = self.decode_errors
         view["clock_base"] = self.clock_base
+        view["keep_audio"] = self.keep_audio  # #2053: the cockpit says so while it is on (SI1/SI3)
+        # #2068: roles whose audio is no longer kept, and why (the cockpit line changes)
+        view["keep_audio_stopped"] = list(self.kept_stopped.values())
         return view

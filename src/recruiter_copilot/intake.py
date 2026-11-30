@@ -25,6 +25,9 @@ SUPPORTED_SUFFIXES = (".pdf", ".docx", *TEXT_SUFFIXES)
 FALLBACK_ENCODING = "cp1250"  # Polish Windows (ANSI) code page
 
 SCANNED_PDF_MESSAGE = "scanned PDF — no text layer; paste the text instead"
+# #2067: Word paragraph styles read as an info-pack "## " heading (python-docx names, lowercased;
+# a Polish Word file stores the same built-in names)
+DOCX_HEADING_STYLES = frozenset({"title", "heading 1", "heading 2"})
 
 
 class IntakeError(ValueError):
@@ -69,28 +72,60 @@ def _pdf_text(path: Path) -> str:
     return text
 
 
-def _docx_text(path: Path) -> str:
+def _row_lines(table: object) -> list[str]:
+    lines: list[str] = []
+    for row in table.rows:  # type: ignore[attr-defined]
+        cells: list[str] = []
+        for cell in row.cells:
+            text = cell.text.strip()
+            if text and (not cells or cells[-1] != text):  # merged cells repeat
+                cells.append(text)
+        if cells:
+            lines.append(" | ".join(cells))
+    return lines
+
+
+def _style_name(paragraph: object) -> str:
+    style = getattr(paragraph, "style", None)
+    return (getattr(style, "name", "") or "").strip().lower()
+
+
+def _docx_text(path: Path, headings: bool = False) -> str:
     import docx  # noqa: PLC0415 — python-docx
+    from docx.table import Table  # noqa: PLC0415
 
     try:
         document = docx.Document(str(path))
     except Exception as e:  # noqa: BLE001 — zip, OPC and XML errors all mean "unreadable"
         raise IntakeError(f"{path.name}: not a readable DOCX ({e})") from e
-    parts = [p.text for p in document.paragraphs if p.text.strip()]
-    for table in document.tables:
-        for row in table.rows:
-            cells: list[str] = []
-            for cell in row.cells:
-                text = cell.text.strip()
-                if text and (not cells or cells[-1] != text):  # merged cells repeat
-                    cells.append(text)
-            if cells:
-                parts.append(" | ".join(cells))
+    if not headings:
+        parts = [p.text for p in document.paragraphs if p.text.strip()]
+        for table in document.tables:
+            parts += _row_lines(table)
+        return "\n".join(parts)
+    # #2067 (info pack, D26): a paragraph in a Word heading style becomes a "## " line, so the
+    # cockpit can split the pack into sections; body and tables stay in document order.
+    parts = []
+    for block in document.iter_inner_content():
+        if isinstance(block, Table):
+            parts += _row_lines(block)
+            continue
+        text = block.text.strip()
+        if not text:
+            continue
+        if _style_name(block) in DOCX_HEADING_STYLES:
+            parts += ["", f"## {text}"] if parts else [f"## {text}"]
+        else:
+            parts.append(block.text)
     return "\n".join(parts)
 
 
-def extract_text(path: Path, max_bytes: int = MAX_BYTES) -> str:
-    """The document's text. Raises ``IntakeError`` (never returns an empty string)."""
+def extract_text(path: Path, max_bytes: int = MAX_BYTES, *, headings: bool = False) -> str:
+    """The document's text. Raises ``IntakeError`` (never returns an empty string).
+
+    ``headings`` (#2067, the job's info pack): a DOCX paragraph in a ``Title`` / ``Heading 1`` /
+    ``Heading 2`` style is written as a ``## `` line (other types are unchanged: a PDF keeps no
+    headings — the page says so)."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
@@ -104,7 +139,7 @@ def extract_text(path: Path, max_bytes: int = MAX_BYTES) -> str:
     if suffix == ".pdf":
         text = _pdf_text(path)
     elif suffix == ".docx":
-        text = _docx_text(path)
+        text = _docx_text(path, headings=headings)
     else:
         text = decode_text(path.read_bytes())
     text = text.replace("\r\n", "\n").strip()

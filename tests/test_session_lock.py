@@ -150,15 +150,17 @@ def _spawn_serve(
     log: Path,
     stub_stt_delay: float | str | None = None,
     stub_load_delay: float | None = None,
+    extra_args: list[str] | None = None,
 ) -> subprocess.Popen:
     """A REAL ``serve`` child on ``folder`` (no API keys, no env file); the caller kills it.
 
     ``stub_stt_delay`` (#2027) runs the same CLI through ``tests/serve_stub_stt.py``: a stub STT
     provider whose decode takes that many seconds, plus an always-on VAD — no model, no GPU.
     A comma list (``"0.2,20"``, #2028) sets the delay per decode call, the last one repeating.
-    ``stub_load_delay`` (#2029) makes the lazy provider load itself take that long."""
+    ``stub_load_delay`` (#2029) makes the lazy provider load itself take that long.
+    ``extra_args`` (#2053) are appended to the serve argv (e.g. ``["--keep-audio"]``)."""
     env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT / "src")}
-    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL"):
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "KEEP_AUDIO"):
         env.pop(var, None)
     entry = ["-m", "recruiter_copilot.cli"]
     if stub_stt_delay is not None or stub_load_delay is not None:
@@ -176,6 +178,7 @@ def _spawn_serve(
                 str(port),
                 "--env-file",
                 str(tmp_path / "none"),
+                *(extra_args or []),
             ],
             cwd=tmp_path,
             env=env,
@@ -386,7 +389,9 @@ def _wait_for_live(port: int, proc: subprocess.Popen, check, what: str) -> None:
 # SIGKILLs at 10 s). Bound = GRACEFUL_SHUTDOWN_S + LIVE_DRAIN_TIMEOUT_S + exit slack.
 ABANDON_EXIT_BOUND_S = 12.0
 
-# #2034: the one line logged when shutdown cancels an /audio handler parked in the provider load
+# #2034 → #2050: the one line logged when an /audio handler parked in the provider load ends —
+# since #2050 on the close itself (uvicorn's 1012), no longer by the cancel at the 5 s bound
+PARKED_CLOSE_LOG = "closed while waiting for the STT provider load"
 PARKED_CANCEL_LOG = "cancelled while waiting for the STT provider load"
 
 
@@ -453,17 +458,18 @@ def test_real_serve_sigterm_exits_without_waiting_for_an_in_flight_decode(tmp_pa
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics (see #1563 tests above)")
-def test_real_serve_sigterm_cancels_an_audio_handler_parked_in_a_slow_provider_load(
+def test_real_serve_sigterm_ends_an_audio_handler_parked_in_a_slow_provider_load(
     tmp_path: Path,
 ) -> None:
-    """#2029: the one ``/audio`` handler state that outlives the 5 s graceful bound.
+    """#2029 → #2050: an ``/audio`` handler parked in the first (slow) model load.
 
-    A handler normally ends on uvicorn's 1012 close at ``ws.receive()``; ``feed`` /
-    ``close_stream`` / ``broadcast`` only put on unbounded queues, so they never park. The
-    exception is ``await live.ensure_provider()`` while the first (slow) model load runs: the
-    close is never read, uvicorn cancels the handler at the bound. Nothing is lost there — the
-    stream is not open yet and the browser sends audio only after ``ready`` — and the load runs
-    on a daemon thread (#2028), so exit does not wait for it."""
+    A handler ends on uvicorn's 1012 close at ``ws.receive()``; ``feed`` / ``close_stream`` /
+    ``broadcast`` only put on unbounded queues, so they never park. Until #2050 the exception
+    was ``await live.ensure_provider()``: the close went unread, so the handler was cancelled at
+    the 5 s bound — or, when the load happened to finish inside the bound, ended on the close
+    after opening a stream (a race). #2050 reads the socket while waiting, so the close wins at
+    once, every time: exit well inside the bound, no "timeout graceful shutdown exceeded", no
+    stream, no audio consumed; the load runs on a daemon thread (#2028) and is abandoned."""
     import json
 
     from websockets.sync.client import connect
@@ -503,17 +509,17 @@ def test_real_serve_sigterm_cancels_an_audio_handler_parked_in_a_slow_provider_l
         out = log.read_text(encoding="utf-8")
         assert code == 0, f"unexpected exit status {code}: {out[-2000:]}"
         assert not (folder / LOCK_FILE).exists(), f"SIGTERM leaked the lock (exit {code})"
-        # the handler really outlived the graceful bound and was cancelled by uvicorn …
-        assert took >= server.GRACEFUL_SHUTDOWN_S - 0.5, f"exit in {took:.1f} s: {out[-1500:]}"
-        assert "timeout graceful shutdown exceeded" in out, out[-2000:]
-        # … and the exit still stays inside the 5 s + 4 s bound (the load is abandoned, #2028)
-        assert took <= ABANDON_EXIT_BOUND_S, f"exit took {took:.1f} s: {out[-1500:]}"
-        assert "abandoning 1 in-flight STT call(s)" in out, out[-2000:]
+        # #2050: the handler ends ON uvicorn's close — it never waits out the graceful bound
+        # (before: took >= 4.5 s and "timeout graceful shutdown exceeded" was asserted)
+        assert took < server.GRACEFUL_SHUTDOWN_S - 1.0, f"exit in {took:.1f} s: {out[-1500:]}"
+        assert "timeout graceful shutdown exceeded" not in out, out[-2000:]
+        assert "abandoning 1 in-flight STT call(s)" in out, out[-2000:]  # the load (#2028)
         assert "not decoded" not in out  # no backlog: no audio was ever consumed
-        # #2034: that cancel is an expected shutdown path — ONE WARNING line naming the role,
-        # not uvicorn's "Exception in ASGI application" + CancelledError traceback
-        parked = [line for line in out.splitlines() if PARKED_CANCEL_LOG in line]
+        # ONE WARNING line naming the role (the close), never the cancel path, never uvicorn's
+        # "Exception in ASGI application" + traceback
+        parked = [line for line in out.splitlines() if PARKED_CLOSE_LOG in line]
         assert len(parked) == 1 and "'candidate'" in parked[0], out[-2000:]
+        assert PARKED_CANCEL_LOG not in out, out[-2000:]
         assert "Traceback" not in out and "CancelledError" not in out, out[-3000:]
         assert "Exception in ASGI application" not in out, out[-3000:]
         transcript = folder / "transcript.json"

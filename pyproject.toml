@@ -60,7 +60,7 @@ recruiter-copilot = "recruiter_copilot.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-recruiter_copilot = ["static/*.html", "static/*.css", "static/*.js"]  # D14: workspace pages share css/js
+recruiter_copilot = ["static/*.html", "static/*.css", "static/*.js", "static/i18n/*.json"]  # D14: shared css/js; #2062 catalogues
 
 [tool.ruff]
 line-length = 100

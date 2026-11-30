@@ -207,6 +207,101 @@ class VadSegmenter:
         return self._emit(now) if self.in_speech and self.frames else None
 
 
+class ShortSegmentMerger:
+    """Join a short closed segment to the SAME role's next one (#2063, opt-in, live only).
+
+    A segment shorter than ``short_seconds`` is held instead of emitted. The next segment joins it
+    when it starts within ``max_gap_seconds`` of the held one's end and the joined span stays
+    within ``max_seconds``; the gap between them is filled with digital silence. A held segment is
+    released ALONE as soon as no speech has resumed within the gap, or once it has waited
+    ``max_wait_seconds`` — so the latency it adds to a live line is at most ``max_wait_seconds``.
+    ``waits`` records ``(emitted start, seconds added)`` for every segment that was held.
+
+    One merger per role stream, so a segment is never joined to the other role's speech (G5).
+    """
+
+    def __init__(
+        self,
+        short_seconds: float,
+        max_gap_seconds: float,
+        max_wait_seconds: float,
+        max_seconds: float,
+        sample_rate: int,
+    ) -> None:
+        self.short_seconds = short_seconds
+        self.max_gap_seconds = max_gap_seconds
+        self.max_wait_seconds = max_wait_seconds
+        self.max_seconds = max_seconds
+        self.sample_rate = sample_rate
+        self.held: Segment | None = None
+        self.waits: list[tuple[float, float]] = []
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> ShortSegmentMerger | None:
+        """``None`` when the setting is off (0) — the stream then runs exactly as before."""
+        if settings.segment_merge_short_seconds <= 0:
+            return None
+        return cls(
+            settings.segment_merge_short_seconds,
+            settings.segment_merge_max_gap_seconds,
+            settings.segment_merge_max_wait_seconds,
+            settings.segment_max_seconds,
+            settings.sample_rate,
+        )
+
+    def _release(self, now: float) -> Segment:
+        held, self.held = self.held, None
+        assert held is not None
+        self.waits.append((held.start, round(max(0.0, now - held.end), 3)))
+        return held
+
+    def _join(self, held: Segment, nxt: Segment) -> Segment:
+        gap_samples = max(0, int(round((nxt.start - held.end) * self.sample_rate)))
+        return Segment(
+            index=nxt.index,
+            start=held.start,
+            end=nxt.end,
+            pcm=held.pcm + b"\x00" * (gap_samples * BYTES_PER_SAMPLE) + nxt.pcm,
+            speech_seconds=held.speech_seconds + nxt.speech_seconds,
+            speaker=held.speaker,
+            continued=held.continued,
+        )
+
+    def offer(self, segment: Segment, now: float) -> list[Segment]:
+        """A segment the role's segmenter just closed → the segment(s) to emit now (0, 1 or 2)."""
+        out: list[Segment] = []
+        held = self.held
+        if held is not None:
+            gap = segment.start - held.end
+            if (
+                0.0 <= gap <= self.max_gap_seconds
+                and segment.end - held.start <= self.max_seconds
+                and now - held.end <= self.max_wait_seconds
+            ):
+                self.held = None
+                self.waits.append((held.start, round(max(0.0, now - held.end), 3)))
+                return [self._join(held, segment)]
+            out.append(self._release(now))
+        if segment.duration < self.short_seconds:
+            self.held = segment
+        else:
+            out.append(segment)
+        return out
+
+    def tick(self, now: float, in_speech: bool) -> list[Segment]:
+        """Called on every frame that closed no segment: release the held one when waiting can
+        no longer help (no speech resumed within the gap) or the wait bound is reached."""
+        if self.held is None:
+            return []
+        waited = now - self.held.end + 1e-6  # the frame clock accumulates float error
+        if waited >= self.max_wait_seconds or (not in_speech and waited >= self.max_gap_seconds):
+            return [self._release(now)]
+        return []
+
+    def flush(self, now: float) -> list[Segment]:
+        return [self._release(now)] if self.held is not None else []
+
+
 # ── audio sources ─────────────────────────────────────────────────────────────────────────
 
 

@@ -49,6 +49,7 @@ from recruiter_copilot.workspace import (
     list_jobs,
     list_reports,
     load_job,
+    fresh_question,
     offer_text,
     save_job,
     slugify,
@@ -316,6 +317,27 @@ def test_new_fields_round_trip(tmp_path: Path) -> None:
     session = load_json(Session, folder / "session.json")
     assert session.plan.sections[1].question_ids == ["q1"]
     assert session.plan.target_minutes == 30
+
+
+def test_fresh_question_keeps_ask_language_and_resets_live_state() -> None:
+    """#2059 (D15 note 11-25): a template/job/interview copy keeps the ask-in language."""
+    q = Question(
+        id="q1",
+        text={"pl": "Opowiedz", "en": "Tell me"},
+        ask_language="en",
+        state=QuestionState.ANSWERED,
+        asked_at=12.0,
+        answers=[AnswerSpan(t_start=12.0, t_end=30.0)],
+        notes="x",
+    )
+    out = fresh_question(q)
+    assert out.ask_language == "en"
+    assert (out.state, out.asked_at, out.answers, out.notes) == (
+        QuestionState.PENDING,
+        None,
+        [],
+        "",
+    )
 
 
 # ── D18 purge scope ─────────────────────────────────────────────────────────────────────────

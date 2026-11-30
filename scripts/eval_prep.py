@@ -24,6 +24,9 @@ Usage (the live model needs Ollama; run it through the GPU lease board from the 
         timeout 1800 python projects/recruiter_copilot/scripts/eval_prep.py --runs 2 --out <dir>
     python scripts/eval_prep.py --offers en_data --runs 1        # one offer
     python scripts/eval_prep.py --rescore <drafts_dir>           # score saved drafts, no model
+    python scripts/eval_prep.py --prep-profile api --model <m>   # draft on the api provider
+        (D12 amendment 11-26; key from the env only — OPENAI_BASE_URL may point at Ollama's /v1
+        for a no-egress round trip). Every row and summary.md name the provider and model.
 
 Every run starts from an EMPTY Ollama prompt cache (D23; ``--warm`` opts out). Output: one JSONL row
 per run + ``summary.md`` + the drafts, in ``--out`` (default ``scripts/outputs/prep_eval_<stamp>/``).
@@ -34,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import statistics
@@ -207,6 +211,7 @@ def stats_row(stats: dict[str, Any] | None, calls: list[dict[str, Any]]) -> dict
         "prompt_tok_first": calls[0]["input_tokens"] if calls else None,
         "prompt_tok_repair": calls[1]["input_tokens"] if len(calls) > 1 else None,
         "out_tok": [c["output_tokens"] for c in calls] or [int(s.get("output_tokens", 0))],
+        "answer_chars": [c.get("answer_chars", 0) for c in calls],
         "truncation": sorted({sig for c in calls for sig in c["truncation"]}),
         "first_try_errors": list(s.get("first_try_errors", []))[:6],
     }
@@ -271,9 +276,32 @@ class RecordingChat:
                 "output_tokens": int(getattr(reply, "output_tokens", 0) or 0),
                 "truncation": list(getattr(reply, "truncation_signals", ()) or ()),
                 "sent_chars": len(prompt) + len(system or ""),
+                # #2047: the visible answer's length; thinking is not returned (#2012), so a
+                # think-on reply's thinking tokens ≈ output_tokens − answer_chars / chars-per-token
+                "answer_chars": len(str(getattr(reply, "text", "") or "")),
             }
         )
         return reply
+
+
+def eval_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    """``--prep-profile`` / ``--model`` as settings overrides (CLI > env > default). ``--model``
+    names the API model on an api run (``PREP_CHAT_MODEL``) and the Ollama model on local."""
+    overrides: dict[str, Any] = {
+        "prep_profile": args.prep_profile,
+        "prep_thinking": getattr(args, "prep_thinking", None),  # #2047
+    }
+    if args.model:
+        env_api = (os.environ.get("PREP_PROFILE") or os.environ.get("PROFILE") or "").lower()
+        api = (args.prep_profile or env_api) == "api"
+        overrides["prep_chat_model" if api else "ollama_model"] = args.model
+    return overrides
+
+
+def provider_and_model(chat: Any) -> tuple[str, str]:
+    """The provider label and model of a chat provider (``ollama:qwen3:14b`` → ollama)."""
+    name = str(getattr(chat, "name", "") or "")
+    return name.partition(":")[0], str(getattr(chat, "model_name", "") or "")
 
 
 def run_one(
@@ -328,6 +356,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warm", action="store_true", help="skip the cold prompt-cache reset (D23)")
     ap.add_argument("--out", default=None, help="output folder (must not exist or be empty)")
     ap.add_argument("--rescore", metavar="DRAFTS_DIR", default=None, help="score saved drafts")
+    ap.add_argument(
+        "--prep-profile",
+        choices=["local", "api"],
+        default=None,
+        help="draft with the local model or the api provider (D12 amendment 11-26; default: "
+        "PREP_PROFILE, else PROFILE). api needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the env",
+    )
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="the model to draft with: PREP_CHAT_MODEL on api, OLLAMA_MODEL on local",
+    )
+    ap.add_argument(
+        "--prep-thinking",
+        dest="prep_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="local drafts with thinking on/off (#2047; default: PREP_THINKING, else on)",
+    )
     args = ap.parse_args(argv)
 
     if args.rescore:
@@ -353,13 +400,24 @@ def main(argv: list[str] | None = None) -> int:
     results = out / "results.jsonl"
 
     from recruiter_copilot.config import load_settings  # noqa: PLC0415
-    from recruiter_copilot.llm import build_chat_provider  # noqa: PLC0415
+    from recruiter_copilot.llm import build_prep_chat_provider  # noqa: PLC0415
 
-    settings = load_settings(overrides={}, env_file=None)
-    chat = RecordingChat(build_chat_provider(settings))
+    settings = load_settings(overrides=eval_overrides(args), env_file=None)
+    use_api = settings.effective_prep_profile().value == "api"
+    chat = RecordingChat(build_prep_chat_provider(settings, use_api))
+    provider, model = provider_and_model(chat.inner)
+    effort = str(getattr(chat.inner, "reasoning_effort", "") or "")
+    thinking = "-" if use_api else ("off" if effort == "none" else "on")  # #2047
+    if use_api:  # SI1: say what leaves the machine before the first call (synthetic offers only)
+        print(
+            f"!! the synthetic offers WILL be sent to {provider} ({model}) at "
+            f"{settings.openai_base_url if provider == 'openai-compatible' else 'the Anthropic API'}",
+            flush=True,
+        )
     print(
-        f"run_id {run_id} START model {chat.inner.name} context "
-        f"{settings.ollama_context_tokens} {'warm' if args.warm else 'cold'} → {out}",
+        f"run_id {run_id} START provider {provider} model {model} thinking {thinking} context "
+        f"{settings.ollama_context_tokens if not use_api else '-'} "
+        f"{'warm' if args.warm else 'cold'} → {out}",
         flush=True,
     )
     rows: list[dict[str, Any]] = []
@@ -367,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         for offer in offers:
             for run in range(1, args.runs + 1):
                 row = run_one(out / "ws", offer, chat, drafts_dir, run, args.warm)
-                row["run_id"] = run_id
+                row.update(run_id=run_id, provider=provider, model=model, thinking=thinking)
                 rows.append(row)
                 with results.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -377,7 +435,11 @@ def main(argv: list[str] | None = None) -> int:
         if reset is not None:
             reset()  # leave the GPU idle
     table = summarise(rows)
-    (out / "summary.md").write_text(f"run_id {run_id}\n\n{table}\n", encoding="utf-8")
+    (out / "summary.md").write_text(
+        f"run_id {run_id} · provider {provider} · model {model} · thinking {thinking}\n\n"
+        f"{table}\n",
+        encoding="utf-8",
+    )
     print(table)
     print(f"run_id {run_id} END", flush=True)
     return 0

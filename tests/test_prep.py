@@ -598,8 +598,12 @@ def test_cli_api_profile_prints_the_si1_line_before_sending(tmp_path: Path, monk
     )
     text = out.getvalue()
     assert rc == 0 and seen == ["sent"]
-    assert text.index("!! api profile") < text.index("drafting interview prep")
-    assert "(SI1 disclosure — shown in the cockpit)" in text
+    # #2048: the prep run's own exact line — a prep-only run sends no transcript, no CV
+    assert text.index("!! interview prep: the job documents WILL be sent to") < text.index(
+        "drafting interview prep"
+    )
+    assert "(SI1 disclosure)" in text
+    assert "transcript" not in text and "candidate documents WILL" not in text
 
 
 def test_cli_bad_languages_flag(tmp_path: Path) -> None:
@@ -638,7 +642,10 @@ def test_model_draft_moves_a_non_language_question_out_of_language_check(job_dir
     assert sections["language check"].minutes == 3 and sections["technical"].minutes == 15
     assert draft.plan.total_minutes == 45 and draft.stats.calls == 1
     assert draft.stats.language_moves == ["q4: language check → technical"]
-    assert draft.warnings == ["moved q4: language check → technical (it does not assess language)"]
+    assert draft.warnings == [
+        "Moved q4: language check → technical, because it does not assess language — check that "
+        "the new section fits"
+    ]
 
 
 def test_enforce_language_check_follows_a_shared_requirement_and_drops_an_empty_section() -> None:
@@ -671,7 +678,8 @@ def test_edited_draft_keeps_the_recruiters_arrangement_with_a_warning(
     sections["technical"].question_ids.remove("q2")
     sections["language check"].question_ids.append("q2")
     assert prep.draft_warnings(edited.requirements, edited.questions, edited.plan) == [
-        "'language check' holds question(s) that do not assess language: q2"
+        "In 'language check' but not assessing language: q2 — move them to another section, or "
+        "mark them as assessing language"
     ]
     with caplog.at_level(logging.WARNING, logger="recruiter_copilot.prep"):
         prep.accept_draft(job_dir, edited)  # a warning, never an error
@@ -679,7 +687,7 @@ def test_edited_draft_keeps_the_recruiters_arrangement_with_a_warning(
     assert spec.plan is not None
     lc = next(s for s in spec.plan.sections if s.name == "language check")
     assert lc.question_ids == ["q3", "q2"]  # not moved: the recruiter arranged it
-    assert "do not assess language: q2" in caplog.text
+    assert "not assessing language: q2" in caplog.text
 
 
 def test_unprobed_must_requirement_is_reported_without_a_model_call(job_dir: Path) -> None:
@@ -688,8 +696,11 @@ def test_unprobed_must_requirement_is_reported_without_a_model_call(job_dir: Pat
     draft = prep.draft_job_prep(job_dir, StubChat(reply))
     assert draft.unprobed_musts == ["r2"] and draft.stats.calls == 1  # r4 is 'nice': not listed
     assert draft.warnings == [
-        "must requirement(s) no question probes: r2",
-        "question(s) linked to no requirement: q2",  # names no requirement → not linked in code
+        "Must requirements that no question checks: r2 — tick them under 'Requirements it probes' "
+        "on a question, or add a question for them",
+        # names no requirement → not linked in code
+        "Questions linked to no requirement: q2 — tick what each one checks under 'Requirements "
+        "it probes', or remove a question you do not need",
     ]
     assert prep.load_draft(job_dir).unprobed_musts == ["r2"]
     assert draft.stats.call_input_tokens == [100]
@@ -861,8 +872,10 @@ def test_model_draft_gets_missing_nice_requirements_from_the_offer(tmp_path: Pat
     # only a FULL source_quote or text (whole words) links a question: "Terraform" alone is not
     # the added line "Infrastructure as code (Terraform)", so q2 stays unlinked and is warned
     assert draft.stats.linked_questions == []
-    assert "question(s) linked to no requirement: q2, q3" in draft.warnings
-    assert any(w.startswith("added from the offer's nice-to-have list") for w in draft.warnings)
+    assert any(
+        w.startswith("Questions linked to no requirement: q2, q3 — ") for w in draft.warnings
+    )
+    assert any(w.startswith("Added from the offer's nice-to-have list") for w in draft.warnings)
 
 
 def test_link_unlinked_questions_only_when_unambiguous() -> None:
@@ -886,7 +899,8 @@ def test_edited_draft_warns_about_a_removed_nice_requirement(job_dir: Path) -> N
     assert not any("nice-to-have" in w for w in draft.warnings)  # r4 quotes the Kafka line
     reqs = [r for r in draft.requirements if r.id != "r4"]
     assert prep.draft_warnings(reqs, draft.questions, draft.plan, prep.offer_text(job_dir)) == [
-        "offer nice-to-have line(s) no requirement quotes: doświadczenie z Kafką"
+        "Nice-to-have lines in the offer no requirement covers: doświadczenie z Kafką — add a "
+        "'nice to have' requirement for each one you want checked"
     ]
 
 
@@ -985,3 +999,68 @@ def test_every_validator_reason_of_a_broken_edit_gets_a_sentence(job_dir: Path) 
     plain = prep.plain_reasons(v.errors)
     assert len(plain) == len(v.errors)
     assert all(p != r and "[" not in p for p, r in zip(plain, v.errors)), plain
+
+
+# ── #2059 ask_language (D15 note 11-25) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "error"),
+    [
+        (None, "", None),  # key absent → the default rule
+        ("", "", None),
+        ("en", "en", None),
+        (" EN ", "en", None),  # normalised
+        ("de", "", "ask_language 'de' is not a session language"),
+        (5, "", "ask_language must be a language code"),
+    ],
+)
+def test_validator_accepts_ask_language_only_as_a_session_language(
+    raw: object, expected: str, error: str | None
+) -> None:
+    q = {"id": "q1", "text": {"pl": "Opowiedz.", "en": "Tell me."}}
+    if raw is not None:
+        q["ask_language"] = raw
+    errors: list[str] = []
+    parsed = prep.parse_question(q, "questions[0]", ["pl", "en"], errors)
+    assert parsed.ask_language == expected
+    assert errors == ([f"questions[0] (q1): {error}"] if error else [])
+    if error:
+        assert "[" not in prep.plain_reason(errors[0])  # the editor shows a sentence
+    shared = prep.check_questions(
+        [Question(id="q1", text=q["text"], ask_language="de")], ["pl", "en"], set()
+    )
+    assert shared == ["questions[0] (q1): ask_language 'de' is not a session language"]
+
+
+def test_generated_draft_writes_the_default_ask_language_in_code(job_dir: Path) -> None:
+    chat = StubChat(good_reply())
+    draft = prep.draft_job_prep(job_dir, chat)
+    # q3 assesses language (job assesses en) → en; the others → the primary (pl)
+    assert {q.id: q.ask_language for q in draft.questions} == {"q1": "pl", "q2": "pl", "q3": "en"}
+    assert "ask_language" not in chat.prompts[0]  # code, not the prompt
+    on_disk = json.loads((job_dir / prep.DRAFT_FILE).read_text(encoding="utf-8"))
+    assert [q["ask_language"] for q in on_disk["questions"]] == ["pl", "pl", "en"]
+
+
+def test_a_model_choice_is_kept_and_accept_keeps_the_recruiters_edit(job_dir: Path) -> None:
+    reply = good_reply()
+    reply["questions"][1]["ask_language"] = "en"  # an explicit value is not overwritten
+    draft = prep.draft_job_prep(job_dir, StubChat(reply))
+    assert draft.questions[1].ask_language == "en"
+    draft.questions[0].ask_language = "en"  # the recruiter's edit in the editor
+    prep.accept_draft(job_dir, draft)
+    spec = ws.load_job(job_dir)
+    assert {q.id: q.ask_language for q in spec.questions} == {"q1": "en", "q2": "en", "q3": "en"}
+    interview = ws.create_interview(job_dir, "Synthetic Person", "2026-12-04")
+    session = load_json(Session, interview / SESSION_FILE)
+    assert session.question("q1").ask_language == "en"  # fresh_question keeps it
+
+
+def test_cv_draft_gets_the_default_ask_language(bundle: Path) -> None:
+    questions = prep.draft_cv_questions(bundle, StubChat(_cv_reply()), n=3)
+    assert [q.ask_language for q in questions] == ["pl", "pl", "pl"]
+    draft = prep.load_cv_draft(bundle)
+    draft.questions[0].ask_language = "fr"  # not a session language → refused on accept
+    with pytest.raises(prep.PrepError, match="ask_language 'fr'"):
+        prep.accept_cv_draft(bundle, draft)

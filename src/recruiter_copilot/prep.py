@@ -35,6 +35,18 @@ without ``assesses_language`` is moved in code to the section that fits, minutes
 only gets a warning (``draft_warnings``). 'must' requirements no question links are listed in
 ``PrepDraft.unprobed_musts`` / ``warnings``. The repair prompt is kept inside the loaded context
 window (``fit_repair_prompt``: compact echo → shorter echo → shorter document excerpt, logged).
+
+#2059 (D15 note 11-25): a question may carry ``ask_language`` — the session language it is ASKED
+in. The validator accepts it (absent/empty = default rule; anything else must be a session
+language); both drafts write the default rule out in code after parsing
+(``set_default_ask_languages``: assessed language for ``assesses_language``, else primary). The
+prompts do not ask the model for it.
+
+#2052 (D29 note 11-25): one pass on the job page. ``prepared_set`` is the ONE editor's content
+(the job bank merged with a pending job draft via ``merge_draft`` — the rule ``accept_draft``
+applies — then the interview's CV questions); ``accept_prepared`` validates the whole edited set as
+one and splits it: job questions → ``job.json`` (only when drafted or edited in this pass), every
+question + the plan → the interview's ``session.json``. CV questions never become job questions.
 """
 
 from __future__ import annotations
@@ -51,10 +63,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from . import languages, ui_i18n
 from .analysis import _extract_json, strip_think_blocks
 from .llm import TRUNCATION_CONTEXT_MARGIN_TOKENS
 from .models import (
     InterviewPlan,
+    JobSpec,
     Languages,
     PlanSection,
     Question,
@@ -63,6 +77,7 @@ from .models import (
     Session,
     load_json,
     save_json,
+    to_dict,
 )
 from .session_lock import SessionLocked, live_owner
 from .store import SESSION_FILE, load_session, save_session
@@ -95,7 +110,8 @@ MAX_ECHOED_REPLY_CHARS = 8_000
 MIN_ECHOED_REPLY_CHARS = 1_500
 MIN_DOC_CHARS = 2_000
 
-LANGUAGE_NAMES = {"pl": "Polish", "en": "English", "de": "German", "uk": "Ukrainian"}
+# #2061: the one list of supported languages lives in ``languages`` (English names here).
+LANGUAGE_NAMES = languages.LANGUAGE_NAMES
 
 PREP_SYSTEM = (
     "You help a recruiter PREPARE a job interview. You only draft; the recruiter reviews, edits "
@@ -123,9 +139,12 @@ class PrepStats:
     data). ``first_try_errors`` are the validator's reasons that triggered the repair call;
     ``call_input_tokens`` the prompt tokens of each call (first, repair); ``language_moves`` the
     code moves out of "language check" (``enforce_language_check``); ``repair_cuts`` what the
-    repair context guard cut from the repair prompt."""
+    repair context guard cut from the repair prompt. ``provider`` + ``model`` name who drafted it
+    (D12 amendment 11-26: ``ollama`` = on this machine; ``openai-compatible`` / ``anthropic`` =
+    sent to that API) — never a key."""
 
     model: str = ""
+    provider: str = ""
     calls: int = 0
     first_try_valid: bool = False
     repair_used: bool = False
@@ -160,6 +179,9 @@ class PrepDraft:
     created_at: str = ""
     status: str = "pending"
     stats: PrepStats = field(default_factory=PrepStats)
+    # #2067: drafted by "regenerate job questions" on a job that has a bank — Accept REPLACES the
+    # bank's requirements, questions and plan instead of appending (False: the D29 merge rule)
+    replaces_bank: bool = False
 
 
 @dataclass
@@ -192,9 +214,18 @@ class PrepValidation:
 
 def session_languages(languages: Languages) -> list[str]:
     """The languages every question needs a wording in: primary, then secondary (if different)."""
-    out = [languages.primary]
-    if languages.secondary and languages.secondary != languages.primary:
-        out.append(languages.secondary)
+    return languages.codes()
+
+
+def set_default_ask_languages(questions: list[Question], languages: Languages) -> list[str]:
+    """D15 note 11-25 (#2059): a GENERATED question without ``ask_language`` gets the default rule
+    written out (assessed language for ``assesses_language``, else primary), in code after
+    parsing — the prompt is not asked for it. Returns ``<id>→<lang>`` for each one set."""
+    out: list[str] = []
+    for q in questions:
+        if not q.ask_language:
+            q.ask_language = q.default_ask_language(languages)
+            out.append(f"{q.id}→{q.ask_language}")
     return out
 
 
@@ -384,7 +415,23 @@ def parse_question(q: object, where: str, languages: list[str], errors: list[str
         expected_signals=_str_list(q.get("expected_signals"), f"{label}.expected_signals", errors),
         requirement_ids=_str_list(q.get("requirement_ids"), f"{label}.requirement_ids", errors),
         assesses_language=assesses,
+        ask_language=_parse_ask_language(q.get("ask_language"), label, languages, errors),
     )
+
+
+def _parse_ask_language(raw: object, label: str, languages: list[str], errors: list[str]) -> str:
+    """Optional ``ask_language`` (D15 note 11-25): absent/empty = the default rule; otherwise it
+    must be one of the session languages."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        errors.append(f"{label}: ask_language must be a language code")
+        return ""
+    code = raw.strip().lower()
+    if code and languages and code not in languages:
+        errors.append(f"{label}: ask_language {code!r} is not a session language")
+        return ""
+    return code
 
 
 def check_questions(
@@ -394,7 +441,8 @@ def check_questions(
     taken: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     """Rules shared by every question set: ids present and unique (and not in ``taken``), a
-    wording in every session language, every requirement id resolves."""
+    wording in every session language, ``ask_language`` (when set) is a session language, every
+    requirement id resolves."""
     errors: list[str] = []
     seen: set[str] = set()
     for i, q in enumerate(questions):
@@ -407,6 +455,8 @@ def check_questions(
         for lang in languages:
             if not (q.text.get(lang) or "").strip():
                 errors.append(f"{label}: no wording in session language {lang!r}")
+        if languages and q.ask_language and q.ask_language not in languages:
+            errors.append(f"{label}: ask_language {q.ask_language!r} is not a session language")
         for rid in q.requirement_ids:
             if rid not in requirement_ids:
                 errors.append(f"{label}: requirement id {rid!r} does not resolve")
@@ -555,12 +605,76 @@ def _numbered(noun: str, ident: str, prefix: str) -> str:
     return f"{noun} {m.group(1)}" if m else f"{noun} {ident}"
 
 
-def _subject(kind: str, index: int, ident: str) -> str:
+def _subject(kind: str, index: int, ident: str, lang: str = "en") -> str:
+    if lang == "pl":
+        if kind == "requirements":
+            return _numbered("Wymaganie", ident, "r") if ident else f"Wymaganie nr {index + 1}"
+        if kind == "questions":
+            return _numbered("Pytanie", ident, "q") if ident else f"Pytanie nr {index + 1}"
+        return (
+            f"Sekcja „{ui_i18n.section_name(ident, 'pl')}”"
+            if ident
+            else f"Sekcja planu nr {index + 1}"
+        )
     if kind == "requirements":
         return _numbered("Requirement", ident, "r") if ident else f"Requirement #{index + 1}"
     if kind == "questions":
         return _numbered("Question", ident, "q") if ident else f"Question #{index + 1}"
     return f"The “{ident}” section" if ident else f"Plan section #{index + 1}"
+
+
+def _plain_item_pl(subject: str, sub: str, detail: str) -> str | None:
+    """Polish twin of ``_plain_item`` (#2062). "<subject>: …" keeps clear of gender agreement."""
+    sections = ", ".join(ui_i18n.section_name(s, "pl") for s in PLAN_SECTIONS)
+    if m := re.fullmatch(r"no wording in session language '([^']*)'", detail):
+        return f"{subject}: brakuje sformułowania {ui_i18n.adverb_pl(m.group(1))}."
+    if detail.startswith("text must be an object mapping"):
+        return f"{subject}: potrzebne jest sformułowanie w każdym języku rozmowy."
+    if m := re.fullmatch(r"duplicate (question|requirement) id '([^']*)'", detail):
+        what = "pytania" if m.group(1) == "question" else "wymagania"
+        return f"Dwa {what} mają ten sam identyfikator {m.group(2)} — nadaj każdemu własny."
+    if m := re.fullmatch(r"requirement id '([^']*)' does not resolve", detail):
+        return f"{subject}: powiązanie z wymaganiem {m.group(1)}, którego nie ma na liście."
+    if m := re.fullmatch(r"question id '([^']*)' does not resolve", detail):
+        return f"{subject}: na liście jest pytanie {m.group(1)}, które nie istnieje."
+    if m := re.fullmatch(r"name '([^']*)' is not one of .*", detail, re.S):
+        return f"{subject}: nieznana nazwa „{m.group(1)}” — użyj jednej z: {sections}."
+    if m := re.fullmatch(r"duplicate section '([^']*)'", detail):
+        name = ui_i18n.section_name(m.group(1), "pl")
+        return f"Sekcja „{name}” występuje dwa razy — zostaw jedną."
+    if m := re.fullmatch(r"ask_language '([^']*)' is not a session language", detail):
+        return (
+            f"{subject}: ma być zadane {ui_i18n.adverb_pl(m.group(1))}, a to nie jest język "
+            "rozmowy."
+        )
+    fixed = {
+        "ask_language must be a language code": (
+            f"{subject}: „język pytania” musi być jednym z języków rozmowy."
+        ),
+        "id must be a non-empty string": f"{subject}: brakuje identyfikatora.",
+        "intent must be a string": f"{subject}: cel musi być zwykłym tekstem.",
+        "assesses_language must be true or false": (
+            f"{subject}: „sprawdza język” musi być zaznaczone albo nie."
+        ),
+        "text must be a non-empty string": f"{subject}: brakuje treści.",
+        "must be an object": f"{subject}: nie da się odczytać — usuń i dodaj ponownie.",
+    }
+    if detail in fixed:
+        return fixed[detail]
+    if detail.startswith("kind must be"):
+        return f"{subject}: wybierz „obowiązkowe” albo „mile widziane”."
+    if detail.startswith("weight must be"):
+        return f"{subject}: waga musi być liczbą większą od 0 i nie większą niż {MAX_WEIGHT:g}."
+    if detail.startswith("minutes must be"):
+        return f"{subject}: podaj liczbę minut większą od 0."
+    if detail == "must be a list of strings":
+        what = {
+            ".expected_signals": "oczekiwanych sygnałów",
+            ".requirement_ids": "powiązań z wymaganiami",
+            ".question_ids": "listy pytań",
+        }.get(sub, "listy")
+        return f"{subject}: nie da się odczytać {what} — jeden element w wierszu."
+    return None
 
 
 def _plain_item(subject: str, sub: str, detail: str) -> str | None:
@@ -580,7 +694,13 @@ def _plain_item(subject: str, sub: str, detail: str) -> str | None:
         )
     if m := re.fullmatch(r"duplicate section '([^']*)'", detail):
         return f"The “{m.group(1)}” section appears twice — keep one."
+    if m := re.fullmatch(r"ask_language '([^']*)' is not a session language", detail):
+        name = LANGUAGE_NAMES.get(m.group(1), f"“{m.group(1)}”")
+        return f"{subject} is set to be asked in {name}, which is not an interview language."
     fixed = {
+        "ask_language must be a language code": (
+            f"{subject}: “ask in” must be one of the interview languages."
+        ),
         "id must be a non-empty string": f"{subject} needs an id.",
         "intent must be a string": f"{subject}: the intent must be plain text.",
         "assesses_language must be true or false": (
@@ -607,11 +727,59 @@ def _plain_item(subject: str, sub: str, detail: str) -> str | None:
     return None
 
 
-def plain_reason(reason: str) -> str:
-    """One validator reason as a sentence for the recruiter.
+def _plain_reason_pl(reason: str) -> str:
+    """Polish twin of ``plain_reason`` (#2062, D14 note 11-25); unknown → machine form."""
+    text = reason.strip()
+    if m := _REASON_HEAD.match(text):
+        subject = _subject(m["kind"], int(m["i"]), (m["id"] or "").strip(), "pl")
+        plain = _plain_item_pl(subject, m["sub"] or "", m["detail"].strip())
+        return plain if plain is not None else reason
+    if m := re.fullmatch(
+        r"plan: missing section '([^']*)'( \(a question assesses language\))?", text
+    ):
+        why = ", bo jedno z pytań sprawdza język" if m.group(2) else ""
+        return f"Plan potrzebuje sekcji „{ui_i18n.section_name(m.group(1), 'pl')}”{why}."
+    if m := re.fullmatch(
+        r"plan: question '([^']*)' must appear in exactly one section, found (\d+)", text
+    ):
+        q = _numbered("Pytanie", m.group(1), "q")
+        n = int(m.group(2))
+        return (
+            f"{q} nie jest w żadnej sekcji planu — przenieś je do jednej."
+            if n == 0
+            else f"{q} jest w {n} sekcjach planu — zostaw je w jednej."
+        )
+    if m := re.fullmatch(r"plan: (\d+) sections cannot fit in (\d+) minute\(s\)", text):
+        n, mins = int(m.group(1)), int(m.group(2))
+        sections = ui_i18n.plural_pl(n, "sekcja", "sekcje", "sekcji")
+        verb = ui_i18n.plural_pl(n, "nie zmieści się", "nie zmieszczą się", "nie zmieści się")
+        where = "minucie" if mins == 1 else "minutach"
+        return (
+            f"{n} {sections} {verb} w {mins} {where} — zwiększ docelową liczbę minut albo usuń "
+            "sekcję."
+        )
+    whole = {
+        "requirements: must be a non-empty list": "Dodaj co najmniej jedno wymaganie.",
+        "questions: must be a non-empty list": "Dodaj co najmniej jedno pytanie.",
+        "plan: must be an object with a 'sections' list": "Nie da się odczytać planu.",
+        "plan.sections: must not be empty": "Plan potrzebuje co najmniej jednej sekcji.",
+        "no questions to accept": "Nie ma pytań do przyjęcia.",
+    }
+    if text in whole:
+        return whole[text]
+    if text.startswith("the reply is not a JSON object"):
+        return "Nie da się odczytać szkicu."
+    return reason
+
+
+def plain_reason(reason: str, lang: str = "en") -> str:
+    """One validator reason as a sentence for the recruiter, in the interface language
+    (``en`` / ``pl``, #2062).
 
     ``questions[0] (q2): no wording in session language 'en'`` → ``Question 2 needs an English
     wording.``. A reason this does not recognise is returned unchanged."""
+    if lang == "pl":
+        return _plain_reason_pl(reason)
     text = reason.strip()
     if m := _REASON_HEAD.match(text):
         subject = _subject(m["kind"], int(m["i"]), (m["id"] or "").strip())
@@ -651,9 +819,9 @@ def plain_reason(reason: str) -> str:
     return reason
 
 
-def plain_reasons(reasons: list[str]) -> list[str]:
+def plain_reasons(reasons: list[str], lang: str = "en") -> list[str]:
     """``plain_reason`` of each, same order (index i explains ``reasons[i]``)."""
-    return [plain_reason(r) for r in reasons]
+    return [plain_reason(r, lang) for r in reasons]
 
 
 # ── deterministic post-parse fixes and recruiter warnings (#2042) ───────────────────────────
@@ -820,7 +988,8 @@ def draft_warnings(
     """Warnings for the recruiter — never errors, so a draft the recruiter arranged on purpose is
     still accepted: questions in "language check" that do not assess language, 'must'
     requirements no question probes, questions linked to no requirement and (with ``offer``)
-    offer nice-to-have lines no requirement quotes (no extra model call)."""
+    offer nice-to-have lines no requirement quotes (no extra model call). #2048: plain words —
+    what is wrong, the ids, then (after " — ") what the recruiter can do about it."""
     out: list[str] = []
     by_id = {q.id: q for q in questions}
     for s in plan.sections if plan else []:
@@ -828,19 +997,28 @@ def draft_warnings(
             stray = [i for i in s.question_ids if i in by_id and not by_id[i].assesses_language]
             if stray:
                 out.append(
-                    f"'{LANGUAGE_CHECK}' holds question(s) that do not assess language: "
-                    f"{', '.join(stray)}"
+                    f"In '{LANGUAGE_CHECK}' but not assessing language: {', '.join(stray)} — "
+                    "move them to another section, or mark them as assessing language"
                 )
     unprobed = unprobed_must_requirements(requirements, questions)
     if unprobed:
-        out.append(f"must requirement(s) no question probes: {', '.join(unprobed)}")
+        out.append(
+            f"Must requirements that no question checks: {', '.join(unprobed)} — tick them under "
+            "'Requirements it probes' on a question, or add a question for them"
+        )
     unlinked = [q.id for q in questions if not q.requirement_ids]
     if unlinked:
-        out.append(f"question(s) linked to no requirement: {', '.join(unlinked)}")
+        out.append(
+            f"Questions linked to no requirement: {', '.join(unlinked)} — tick what each one "
+            "checks under 'Requirements it probes', or remove a question you do not need"
+        )
     if offer is not None:
         missing = unquoted_nice_lines(requirements, offer)
         if missing:
-            out.append(f"offer nice-to-have line(s) no requirement quotes: {'; '.join(missing)}")
+            out.append(
+                f"Nice-to-have lines in the offer no requirement covers: {'; '.join(missing)} — "
+                "add a 'nice to have' requirement for each one you want checked"
+            )
     return out
 
 
@@ -1113,7 +1291,10 @@ def _generate(
     Still invalid → ``PrepError`` (with the stats, for the caller's measurement). The repair
     prompt goes through ``fit_repair_prompt`` (``rebuild``/``doc_chars``: the prompt with a
     shorter document excerpt, and the document's full length)."""
-    stats = PrepStats(model=str(getattr(chat, "model_name", "") or ""))
+    stats = PrepStats(
+        model=str(getattr(chat, "model_name", "") or ""),
+        provider=str(getattr(chat, "name", "") or "").partition(":")[0],
+    )
     t0 = time.perf_counter()
     obj, text = _ask(chat, prompt, max_tokens, stats)
     v = validate(obj)
@@ -1151,10 +1332,15 @@ def draft_job_prep(
     *,
     target_minutes: int = DEFAULT_TARGET_MINUTES,
     n_questions: int = DEFAULT_N_QUESTIONS,
+    replace_bank: bool = False,
 ) -> PrepDraft:
     """Draft requirements, questions and a timed plan from the job's offer (D29) and write them
     to ``jobs/<job>/draft.json`` (pending; ``job.json`` is not touched). Overwrites an older
-    pending draft. Raises ``PrepError`` (nothing written) when the draft stays invalid."""
+    pending draft. Raises ``PrepError`` (nothing written) when the draft stays invalid.
+
+    ``replace_bank`` (#2067, the one-pass "regenerate job questions"): when the job has a bank,
+    the draft is marked ``replaces_bank`` — the editors show it in place of the bank and Accept
+    replaces the bank with it."""
     job_dir = Path(job_dir)
     spec = load_job(job_dir)
     offer = offer_text(job_dir)
@@ -1186,13 +1372,22 @@ def draft_job_prep(
     stats.language_moves = enforce_language_check(v.questions, v.plan)
     stats.added_nice = add_missing_nice_requirements(v.requirements, offer)
     stats.linked_questions = link_unlinked_questions(v.questions, v.requirements)
-    notes = [f"moved {m} (it does not assess language)" for m in stats.language_moves]
+    set_default_ask_languages(v.questions, spec.languages)  # D15 note 11-25, in code
+    # #2048: what code did, then (after " — ") what the recruiter may want to check
+    notes = [
+        f"Moved {m}, because it does not assess language — check that the new section fits"
+        for m in stats.language_moves
+    ]
     if stats.added_nice:
         notes.append(
-            "added from the offer's nice-to-have list (the model left them out): "
+            "Added from the offer's nice-to-have list (the model left them out): "
             + ", ".join(stats.added_nice)
+            + " — remove any you do not want to check"
         )
-    notes += [f"linked {link} (named in the question)" for link in stats.linked_questions]
+    notes += [
+        f"Linked {link} (the question names it) — change the link if it is wrong"
+        for link in stats.linked_questions
+    ]
     draft = PrepDraft(
         job_title=spec.title,
         languages=languages,
@@ -1205,6 +1400,7 @@ def draft_job_prep(
         warnings=notes + draft_warnings(v.requirements, v.questions, v.plan, offer),
         created_at=now_iso(),
         stats=stats,
+        replaces_bank=replace_bank and bool(spec.questions),
     )
     save_json(draft, job_dir / DRAFT_FILE)
     if draft.ungrounded:
@@ -1243,6 +1439,7 @@ def _draft_as_reply(draft: PrepDraft) -> dict[str, Any]:
                 "expected_signals": list(q.expected_signals),
                 "requirement_ids": list(q.requirement_ids),
                 "assesses_language": q.assesses_language,
+                "ask_language": q.ask_language,
             }
             for q in draft.questions
         ],
@@ -1302,9 +1499,39 @@ def accept_draft(job_dir: Path, draft: PrepDraft | None = None) -> list[str]:
     for warning in draft_warnings(v.requirements, v.questions, v.plan, offer):
         logger.warning("accepting %s anyway: %s", job_dir.name, warning)
 
+    _req_map, q_map = merge_draft(
+        spec, v.requirements, v.questions, v.plan, replace=draft.replaces_bank
+    )
+    save_job(job_dir, spec)
+    if from_file and (job_dir / DRAFT_FILE).is_file():
+        archive_draft(job_dir / DRAFT_FILE)
+    return [q_map[q.id] for q in v.questions]
+
+
+def merge_draft(
+    spec: JobSpec,
+    requirements: list[Requirement],
+    questions: list[Question],
+    plan: InterviewPlan,
+    *,
+    replace: bool = False,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Merge a (validated) draft into ``spec`` IN MEMORY — the rule ``accept_draft`` applies and
+    the one editor shows (D29 note 11-25). Requirements and questions are appended; an id the job
+    already uses is renamed (``r<n>`` / ``q<n>``, references follow) unless the requirement text is
+    identical (reused). The draft's plan becomes the plan; questions the job already had go first
+    in "experience" (or the first section). Returns (requirement id map, question id map).
+
+    ``replace`` (#2067, a ``replaces_bank`` draft): the draft's requirements, questions and plan
+    take the bank's place as they are (ids kept, identity maps)."""
+    if replace:
+        spec.requirements = copy.deepcopy(requirements)
+        spec.questions = [fresh_question(q) for q in questions]
+        spec.plan = copy.deepcopy(plan)
+        return {r.id: r.id for r in requirements}, {q.id: q.id for q in questions}
     req_by_id = {r.id: r for r in spec.requirements}
     req_map: dict[str, str] = {}
-    for req in v.requirements:
+    for req in requirements:
         existing = req_by_id.get(req.id)
         if existing is not None and existing.text == req.text:
             req_map[req.id] = req.id
@@ -1319,7 +1546,7 @@ def accept_draft(job_dir: Path, draft: PrepDraft | None = None) -> list[str]:
     taken = {q.id for q in spec.questions}
     previous = [q.id for q in spec.questions]
     q_map: dict[str, str] = {}
-    for q in v.questions:
+    for q in questions:
         new_q = fresh_question(q)
         new_q.id = q.id if q.id not in taken else _next_id("q", taken)
         new_q.requirement_ids = [req_map.get(rid, rid) for rid in q.requirement_ids]
@@ -1327,28 +1554,34 @@ def accept_draft(job_dir: Path, draft: PrepDraft | None = None) -> list[str]:
         q_map[q.id] = new_q.id
         spec.questions.append(new_q)
 
-    plan = copy.deepcopy(v.plan)
-    for section in plan.sections:
-        section.question_ids = [q_map[qid] for qid in section.question_ids]
-    if previous and plan.sections:
-        home = next((s for s in plan.sections if s.name == CV_SECTION), plan.sections[0])
+    new_plan = copy.deepcopy(plan)
+    for section in new_plan.sections:
+        section.question_ids = [q_map.get(qid, qid) for qid in section.question_ids]
+    if previous and new_plan.sections:
+        home = next((s for s in new_plan.sections if s.name == CV_SECTION), new_plan.sections[0])
         home.question_ids = previous + home.question_ids
-    spec.plan = plan
-    save_job(job_dir, spec)
-    if from_file and (job_dir / DRAFT_FILE).is_file():
-        archive_draft(job_dir / DRAFT_FILE)
-    return [q_map[q.id] for q in v.questions]
+    spec.plan = new_plan
+    return req_map, q_map
 
 
 # ── CV-tailored questions (candidate data: the interview bundle only) ───────────────────────
 
 
 def draft_cv_questions(
-    interview_dir: Path, chat: object, *, n: int = DEFAULT_N_CV_QUESTIONS
+    interview_dir: Path,
+    chat: object,
+    *,
+    n: int = DEFAULT_N_CV_QUESTIONS,
+    requirements: list[Requirement] | None = None,
+    existing: list[Question] | None = None,
 ) -> list[Question]:
     """Questions probing the claims in this bundle's CV (``docs/cv.*``), marked ``cv_tailored``,
     written to ``<interview>/draft_cv.json`` — never job.json, never a template (D28/D29). No
-    assessment of the candidate is asked for or kept (SI2)."""
+    assessment of the candidate is asked for or kept (SI2).
+
+    ``requirements`` / ``existing`` (D29 note 11-25): the one-pass prepare drafts the CV questions
+    against the job questions drafted in the same run (not yet in the bundle); default = the
+    bundle's own requirements and questions."""
     folder = Path(interview_dir)
     session = load_session(folder)
     cv = session.candidate.cv.strip()
@@ -1357,13 +1590,13 @@ def draft_cv_questions(
     if n < 1:
         raise PrepError(["n must be at least 1"])
     languages = session_languages(session.languages)
-    req_ids = {r.id for r in session.job.requirements}
-    taken = {q.id for q in session.questions}
+    reqs = session.job.requirements if requirements is None else requirements
+    planned = session.questions if existing is None else existing
+    req_ids = {r.id for r in reqs}
+    taken = {q.id for q in session.questions} | {q.id for q in planned}
 
     def build(max_doc_chars: int = MAX_DOC_CHARS) -> str:
-        return build_cv_prompt(
-            cv, session.job.requirements, session.questions, languages, n, max_doc_chars
-        )
+        return build_cv_prompt(cv, reqs, planned, languages, n, max_doc_chars)
 
     def validate(obj: object) -> PrepValidation:
         return validate_cv_questions(
@@ -1371,6 +1604,7 @@ def draft_cv_questions(
         )
 
     v, stats = _generate(chat, build(), validate, CV_MAX_TOKENS, build, len(cv))
+    set_default_ask_languages(v.questions, session.languages)  # D15 note 11-25, in code
     draft = CvDraft(
         questions=v.questions,
         cv_quotes=v.cv_quotes,
@@ -1429,3 +1663,185 @@ def accept_cv_draft(interview_dir: Path, draft: CvDraft | None = None) -> list[s
     if from_file and (folder / CV_DRAFT_FILE).is_file():
         archive_draft(folder / CV_DRAFT_FILE)
     return added
+
+
+# ── one pass: job + CV questions in ONE editor, Accept splits them (D29 note 11-25, #2052) ──
+
+
+@dataclass
+class PreparedSet:
+    """What the one editor shows for one interview: the job questions (the accepted bank, merged
+    with the pending job draft when there is one — ``merge_draft``, the rule Accept used to apply)
+    followed by the CV questions (``cv_tailored``: the bundle's own plus the pending CV draft).
+    ``job_source`` = "draft" when a job draft is pending (Accept then writes ``job.json``)."""
+
+    job_source: str
+    requirements: list[Requirement]
+    questions: list[Question]
+    plan: InterviewPlan | None
+    target_minutes: int
+    cv_ids: list[str]
+    cv_quotes: dict[str, str] = field(default_factory=dict)
+    cv_ungrounded: list[str] = field(default_factory=list)
+    job_ungrounded: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # the job draft's notes (machine form)
+    job_stats: PrepStats | None = None
+    cv_stats: PrepStats | None = None
+    pending: bool = False  # a job or CV draft is waiting for the recruiter
+    # #2067: a "regenerate" draft is shown in place of the bank — how many bank questions Accept
+    # replaces (0 = the draft, if any, merges into the bank)
+    replaces_bank: int = 0
+
+
+def prepared_set(job_dir: Path, interview_dir: Path) -> PreparedSet:
+    """The one editor's content (read only — nothing is written)."""
+    job_dir, folder = Path(job_dir), Path(interview_dir)
+    spec = copy.deepcopy(load_job(job_dir))
+    bank_requirements = {r.id: r for r in spec.requirements}
+    target = spec.plan.target_minutes if spec.plan else DEFAULT_TARGET_MINUTES
+    out = PreparedSet("bank", [], [], None, target, [])
+    if (job_dir / DRAFT_FILE).is_file():
+        draft = load_draft(job_dir)
+        if draft.replaces_bank:
+            out.replaces_bank = len(spec.questions)
+        req_map, _ = merge_draft(
+            spec, draft.requirements, draft.questions, draft.plan, replace=draft.replaces_bank
+        )
+        out.job_source, out.notes, out.job_stats = "draft", list(draft.warnings), draft.stats
+        out.job_ungrounded = [req_map.get(r, r) for r in draft.ungrounded]
+        out.target_minutes = draft.target_minutes
+    session = load_json(Session, folder / SESSION_FILE)
+    cv_qs = [copy.deepcopy(q) for q in session.questions if q.cv_tailored]
+    if (folder / CV_DRAFT_FILE).is_file():
+        cvd = load_cv_draft(folder)
+        out.cv_stats = cvd.stats
+        taken = {q.id for q in spec.questions} | {q.id for q in cv_qs}
+        for q in cvd.questions:
+            new_id = q.id if q.id not in taken else _next_id("cv", taken)
+            out.cv_quotes[new_id] = cvd.cv_quotes.get(q.id, "")
+            if q.id in cvd.ungrounded:
+                out.cv_ungrounded.append(new_id)
+            q.id, q.cv_tailored = new_id, True
+            taken.add(new_id)
+            cv_qs.append(q)
+    out.pending = out.job_source == "draft" or (folder / CV_DRAFT_FILE).is_file()
+    if out.replaces_bank:  # a CV question linking a bank requirement the new draft dropped keeps it
+        have = {r.id for r in spec.requirements}
+        for rid in dict.fromkeys(rid for q in cv_qs for rid in q.requirement_ids):
+            if rid not in have and rid in bank_requirements:
+                spec.requirements.append(copy.deepcopy(bank_requirements[rid]))
+                have.add(rid)
+    plan = copy.deepcopy(spec.plan)
+    if plan is not None and plan.sections:
+        placed = {qid for s in plan.sections for qid in s.question_ids}
+        home = next((s for s in plan.sections if s.name == CV_SECTION), plan.sections[0])
+        home.question_ids.extend(q.id for q in cv_qs if q.id not in placed)
+    out.requirements, out.plan = spec.requirements, plan
+    out.questions = list(spec.questions) + cv_qs
+    out.cv_ids = [q.id for q in cv_qs]
+    return out
+
+
+def _job_plan(plan: InterviewPlan, keep: set[str]) -> InterviewPlan:
+    out = copy.deepcopy(plan)
+    for s in out.sections:
+        s.question_ids = [qid for qid in s.question_ids if qid in keep]
+    return out
+
+
+@dataclass
+class PreparedAccept:
+    job_written: bool
+    job_questions: list[str]
+    interview_questions: list[str]
+    cv_questions: list[str]
+    rescaled: bool
+    ungrounded: list[str]
+    warnings: list[str]
+
+
+def accept_prepared(
+    job_dir: Path,
+    interview_dir: Path,
+    edited: dict[str, Any],
+    *,
+    target_minutes: int,
+    cv_ids: set[str] | frozenset[str] = frozenset(),
+) -> PreparedAccept:
+    """The recruiter's Accept of the one editor (D29 note 11-25): the WHOLE edited set (validator
+    shape: requirements, questions, plan) is validated as one; on any error ``PrepError`` and
+    nothing is written. Then it is split: the CV questions (``cv_ids`` the page marks, plus every
+    CV question the server knows of — they can never become job questions) stay candidate data;
+    the job questions + requirements + plan (CV ids removed) go to ``job.json`` only when a job
+    draft was pending or they differ from the bank (drafted or edited in this pass); the whole set
+    + plan goes to the interview's ``session.json`` (live state of a question already there is
+    kept). Pending drafts are archived. Refused while a cockpit serves the interview."""
+    job_dir, folder = Path(job_dir), Path(interview_dir)
+    owner = live_owner(folder)
+    if owner is not None:
+        raise SessionLocked(
+            f"{folder.name} is being served by a cockpit (PID {owner.get('pid')}) — stop the "
+            "cockpit, then accept"
+        )
+    spec = load_job(job_dir)
+    known = prepared_set(job_dir, folder)
+    offer = offer_text(job_dir)
+    v = validate_prep(
+        edited,
+        languages=session_languages(spec.languages),
+        offer=offer,
+        target_minutes=target_minutes,
+        require_all_sections=False,
+    )
+    if v.errors:
+        raise PrepError(v.errors)
+    assert v.plan is not None
+    cv = (set(cv_ids) | set(known.cv_ids)) & {q.id for q in v.questions}
+    for q in v.questions:
+        q.cv_tailored = q.id in cv
+    job_qs = [q for q in v.questions if q.id not in cv]
+    job_plan = _job_plan(v.plan, {q.id for q in job_qs})
+    new_job = copy.deepcopy(spec)
+    new_job.requirements = copy.deepcopy(v.requirements)
+    new_job.questions = [fresh_question(q) for q in job_qs]
+    new_job.plan = job_plan
+    changed = to_dict_list(new_job.requirements) != to_dict_list(spec.requirements) or (
+        to_dict_list(new_job.questions) != to_dict_list(spec.questions)
+        or (to_dict(new_job.plan) if new_job.plan else None)
+        != (to_dict(spec.plan) if spec.plan else None)
+    )
+    write_job = known.job_source == "draft" or changed
+
+    session = load_json(Session, folder / SESSION_FILE)
+    before = {q.id: q for q in session.questions}
+    questions: list[Question] = []
+    for q in v.questions:
+        new_q = fresh_question(q)
+        old = before.get(q.id)
+        if old is not None:  # never lose a question's live state (asked / answers / notes)
+            new_q.state, new_q.asked_at = old.state, old.asked_at
+            new_q.answers, new_q.notes = old.answers, old.notes
+        questions.append(new_q)
+    session.questions = questions
+    session.job.requirements = copy.deepcopy(v.requirements)
+    session.plan = copy.deepcopy(v.plan)
+    save_session(session, folder)
+    if write_job:
+        save_job(job_dir, new_job)  # refuses a cv_tailored question (D28) — none is left here
+    if known.job_source == "draft" and (job_dir / DRAFT_FILE).is_file():
+        archive_draft(job_dir / DRAFT_FILE)
+    if (folder / CV_DRAFT_FILE).is_file():
+        archive_draft(folder / CV_DRAFT_FILE)
+    return PreparedAccept(
+        job_written=write_job,
+        job_questions=[q.id for q in job_qs],
+        interview_questions=[q.id for q in questions],
+        cv_questions=[q.id for q in questions if q.cv_tailored],
+        rescaled=v.rescaled,
+        ungrounded=v.ungrounded,
+        warnings=draft_warnings(v.requirements, v.questions, v.plan, offer),
+    )
+
+
+def to_dict_list(items: list[Any]) -> list[dict[str, Any]]:
+    return [to_dict(x) for x in items]

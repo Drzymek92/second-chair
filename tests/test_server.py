@@ -193,14 +193,32 @@ def test_replay_end_is_in_the_last_snapshot(demo_session, settings, replay_event
     a second replay while one runs is refused."""
     with TestClient(create_app(settings, demo_session, replay_events)) as client:
         with client.websocket_connect("/events") as ws:
-            assert ws.receive_json()["replay"] == {"running": False, "error": ""}
+            assert ws.receive_json()["replay"] == {"running": False, "error": "", "error_pl": ""}
             assert client.post("/replay", params={"delay": 0.0}).status_code == 202
             seen = [ws.receive_json()["replay"] for _ in replay_events]
             assert all(r["running"] for r in seen[:-1]) and seen[-1] == {
                 "running": False,
                 "error": "",
+                "error_pl": "",
             }
             assert client.get("/session").json()["replay"]["running"] is False
+
+
+def test_the_replay_task_is_referenced_while_it_runs(demo_session, settings, replay_events):
+    """#2048: the cockpit holds the /replay task (the loop keeps tasks only weakly), so it
+    cannot be garbage-collected mid-run; it is the task that drove the events."""
+    app = create_app(settings, demo_session, replay_events)
+    with TestClient(app) as client:
+        assert app.state.cockpit.replay_task is None
+        with client.websocket_connect("/events") as ws:
+            ws.receive_json()
+            assert client.post("/replay", params={"delay": 0.0}).status_code == 202
+            task = app.state.cockpit.replay_task
+            assert isinstance(task, asyncio.Task) and task.get_name() == "replay"
+            for _ in replay_events:
+                ws.receive_json()
+        assert client.get("/session").json()["replay"]["running"] is False
+        assert app.state.cockpit.replay_task is task
 
 
 def test_a_replay_that_fails_reports_it_and_stops_running(demo_session, settings, replay_events):
@@ -274,6 +292,23 @@ def test_save_answer_and_set_notes_unknown_id_raise(demo_session, demo_transcrip
 def test_set_notes_sets_field(demo_session):
     set_notes(demo_session, "q2", "strong on latency, vague on metrics")
     assert demo_session.question("q2").notes == "strong on latency, vague on metrics"
+
+
+def test_question_view_leads_with_the_ask_language(demo_session, settings):
+    """#2059 (D15 note 11-25): ``text`` = the wording the interviewer asks; ``wordings`` has it
+    first, then the other session language. Default rule: assessed language for a language
+    check (demo q4, assess = en), else the primary (pl)."""
+    demo_session.question("q2").ask_language = "en"  # in memory only; examples/ is read-only
+    qs = {q["id"]: q for q in session_state(demo_session, [], settings)["questions"]}
+    assert qs["q2"]["ask_language"] == "en" and qs["q2"]["text"].startswith("Which LLM")
+    assert [w["lang"] for w in qs["q2"]["wordings"]] == ["en", "pl"]
+    assert qs["q1"]["ask_language"] == "pl" and [w["lang"] for w in qs["q1"]["wordings"]] == [
+        "pl",
+        "en",
+    ]
+    assert qs["q4"]["ask_language"] == "en" and len(qs["q4"]["wordings"]) == 1
+    # proposals and the tracker fields are unchanged by the feature
+    assert {"state", "allowed", "answers", "notes", "intent"} <= set(qs["q2"])
 
 
 def test_question_view_exposes_spans_and_notes(demo_session, demo_transcript, settings):

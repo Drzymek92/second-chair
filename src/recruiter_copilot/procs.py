@@ -1,10 +1,10 @@
-"""Child-process + port helpers shared by the workspace app and the desktop launcher.
+"""Child-process + port helpers shared by the workspace app and a desktop launcher.
 
-One definition of the rules both spawners keep (D14, #1563/#2023/#2027):
+One definition of the rules every spawner keeps (D14, #1563/#2023/#2027):
 
-- **Ports:** pick the first free loopback port in a range, never a reserved one (8787 belongs to
-  another service on the lab machine — never bind or signal it) and never one the caller already
-  uses. The range itself is the caller's (the workspace app reads ``Settings.cockpit_ports()``).
+- **Ports:** pick the first free loopback port in a range, never a reserved one (it belongs to
+  another local service — never bind or signal it) and never one the caller already uses. The
+  range itself is the caller's (the workspace app reads ``Settings.cockpit_ports()``).
 - **Detach:** a child runs in its own session (a terminal Ctrl-C reaches only the parent, which
   forwards exactly ONE SIGINT — a second one would be uvicorn's force quit, skipping the transcript
   drain) with ``PR_SET_PDEATHSIG=SIGINT`` (a parent killed outright still lets ``serve`` persist
@@ -13,8 +13,8 @@ One definition of the rules both spawners keep (D14, #1563/#2023/#2027):
 - **Stop:** ONE SIGINT (serve's clean path), a bounded wait, SIGTERM only if that times out.
   Never SIGKILL.
 
-This module depends on the standard library only; ``scripts/launch_cockpit.py`` (lab-only, not in
-the public copy) imports it, never the other way round.
+This module depends on the standard library only; a desktop launcher (not part of this package)
+may import it, never the other way round.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
-RESERVED_PORTS = frozenset({8787})  # another service on the lab machine — never bind or signal it
+RESERVED_PORTS = frozenset({8787})  # another local service — never bind or signal it
 STOP_WAIT_S = 15.0  # serve's own bound is 5 s graceful + 4 s drain (#2023/#2027)
 PR_SET_PDEATHSIG = 1  # linux/prctl.h
 LOOPBACK = "127.0.0.1"

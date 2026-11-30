@@ -1,5 +1,6 @@
 """Domain contract for recruiter_copilot (design/DECISIONS.md D15, D16, D17, D20; D28/D29 add the
-workspace ``JobSpec`` and the optional ``plan`` / ``template_ref`` / ``cv_tailored`` fields).
+workspace ``JobSpec`` and the optional ``plan`` / ``template_ref`` / ``cv_tailored`` fields; the D15
+note 11-25 adds the optional per-question ``ask_language``).
 
 Every other module reads and writes these shapes. Stdlib only: dataclasses + json, so a session
 bundle stays inspectable and hand-editable on disk (`sessions/<id>/session.json`).
@@ -100,6 +101,13 @@ class Languages:
     assess_language: str | None = None  # language to assess (D17), or None = no assessment
     report_language: str | None = None  # None = primary
 
+    def codes(self) -> list[str]:
+        """The session languages: primary, then secondary (when set and different)."""
+        out = [self.primary]
+        if self.secondary and self.secondary != self.primary:
+            out.append(self.secondary)
+        return out
+
 
 @dataclass
 class Requirement:
@@ -194,12 +202,40 @@ class Question:
     # candidate data: it lives only in that interview's bundle and is never saved into a template
     # (templates.save_template leaves it out) or into a job's job.json (D28).
     cv_tailored: bool = False
+    # D15 note 11-25 (#2059): the language the interviewer ASKS this question in — one of the
+    # session languages. "" = the default rule (``default_ask_language``). Optional and additive:
+    # an older file without the key loads with "" and the schema stays v1.
+    ask_language: str = ""
 
     def wording(self, lang: str) -> str:
         """The question in ``lang``, falling back to any available wording."""
         if lang in self.text:
             return self.text[lang]
         return next(iter(self.text.values()), "")
+
+    def default_ask_language(self, languages: Languages) -> str:
+        """D15 note 11-25: the assessed language for a question with ``assesses_language`` (when
+        the session assesses one), else the primary language."""
+        if self.assesses_language and languages.assess_language in languages.codes():
+            return str(languages.assess_language)
+        return languages.primary
+
+    def ask_in(self, languages: Languages) -> str:
+        """The language the cockpit shows first: ``ask_language`` when it is a session language,
+        else the default rule (a stale/hand-edited value never breaks the cockpit)."""
+        if self.ask_language and self.ask_language in languages.codes():
+            return self.ask_language
+        return self.default_ask_language(languages)
+
+    def wordings_for_asking(self, languages: Languages) -> list[tuple[str, str]]:
+        """``(lang, wording)`` pairs, the ask-language first, then the other session languages,
+        then any other wording the question carries. Languages without a wording are skipped."""
+        order = [self.ask_in(languages), *languages.codes(), *self.text]
+        out: list[tuple[str, str]] = []
+        for lang in dict.fromkeys(order):
+            if (self.text.get(lang) or "").strip():
+                out.append((lang, self.text[lang]))
+        return out
 
 
 @dataclass

@@ -313,6 +313,128 @@ def test_cancelling_one_waiter_does_not_cancel_the_shared_load(settings, demo_se
     assert factory.calls == 1 and provider is live.provider
 
 
+def _audio_scope(role: str) -> dict:
+    return {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "scheme": "ws",
+        "http_version": "1.1",
+        "path": "/audio",
+        "raw_path": b"/audio",
+        "root_path": "",
+        "query_string": f"role={role}".encode(),
+        "headers": [(b"host", b"127.0.0.1:8765")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8765),
+        "subprotocols": [],
+    }
+
+
+def test_a_close_during_the_first_provider_load_ends_the_handler_on_the_close(
+    settings, demo_session, monkeypatch
+):
+    """#2050: a handler parked in the first (slow) STT provider load never read the socket, so a
+    close — the client's, or uvicorn's 1012 at shutdown — went unseen: the handler stayed until
+    the load ended (or was cancelled at the 5 s graceful bound), then opened a stream for a gone
+    client and fed it audio queued before ``ready``. Driven at the ASGI level (a real
+    ``websocket.disconnect``, no TestClient cancel): the handler must end ON the close while the
+    load is still blocked, open no stream, consume no audio — and the shared load still lands."""
+    import asyncio
+
+    from recruiter_copilot import server
+
+    factory = GatedFactory()
+    monkeypatch.setattr(server, "build_stt_provider", lambda *_a, **_k: factory())
+    app = create_app(settings, demo_session, vad=FakeVad())
+    live = app.state.cockpit.live
+
+    async def main() -> tuple[list[dict], bool]:
+        inbox: asyncio.Queue = asyncio.Queue()
+        sent: list[dict] = []
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        for m in (
+            {"type": "websocket.connect"},
+            {"type": "websocket.receive", "text": _hello()},
+        ):
+            inbox.put_nowait(m)
+        handler = asyncio.ensure_future(app(_audio_scope("candidate"), inbox.get, send))
+        for _ in range(200):  # the load started: the handler is parked in it
+            if factory.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert factory.calls == 1
+        inbox.put_nowait({"type": "websocket.receive", "bytes": b"\x00\x10" * 1600})  # pre-ready
+        inbox.put_nowait({"type": "websocket.disconnect", "code": 1001})  # the close
+        try:
+            await asyncio.wait_for(asyncio.shield(handler), timeout=1.0)
+            ended_on_close = True
+        except TimeoutError:
+            ended_on_close = False
+        assert live.streams == {} and live.provider is None  # nothing opened, load still gated
+        factory.gate.set()
+        await asyncio.wait_for(handler, timeout=5)
+        await asyncio.wait_for(live.ensure_provider(), timeout=5)  # the shared load landed
+        return sent, ended_on_close
+
+    sent, ended_on_close = asyncio.run(main())
+    assert ended_on_close, "the handler waited for the provider load instead of the close"
+    assert not any(m.get("text") and '"ready"' in m["text"] for m in sent), sent
+    assert live.streams == {} and live.lines == 0 and isinstance(live.provider, StubStt)
+    assert factory.calls == 1
+
+
+def test_a_cancel_while_parked_in_the_provider_load_logs_one_warning_and_ends_cleanly(
+    settings, demo_session, monkeypatch, caplog
+):
+    """#2068: the ``except asyncio.CancelledError`` backstop #2050 left unexercised (#2034). The
+    handler TASK is cancelled while ``_provider_or_close`` waits on the gated first load (no
+    close arrives): it logs ONE WARNING, uncancels and RETURNS — the task ends done, not
+    cancelled, raising nothing — with no stream opened, no ``ready`` sent and the shared load
+    left running for the next socket."""
+    import asyncio
+
+    from recruiter_copilot import server
+
+    factory = GatedFactory()
+    monkeypatch.setattr(server, "build_stt_provider", lambda *_a, **_k: factory())
+    app = create_app(settings, demo_session, vad=FakeVad())
+    live = app.state.cockpit.live
+
+    async def main() -> tuple[list[dict], asyncio.Task]:
+        inbox: asyncio.Queue = asyncio.Queue()
+        sent: list[dict] = []
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        inbox.put_nowait({"type": "websocket.connect"})
+        inbox.put_nowait({"type": "websocket.receive", "text": _hello()})
+        handler = asyncio.ensure_future(app(_audio_scope("interviewer"), inbox.get, send))
+        for _ in range(200):  # the load started: the handler is parked in it
+            if factory.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert factory.calls == 1
+        handler.cancel()  # e.g. the server cancelling its tasks at shutdown
+        await asyncio.wait_for(asyncio.wait({handler}), timeout=2.0)
+        assert live.streams == {} and live.provider is None  # nothing opened; load still gated
+        factory.gate.set()
+        await asyncio.wait_for(live.ensure_provider(), timeout=5)  # the shared load landed
+        return sent, handler
+
+    with caplog.at_level("WARNING", logger="recruiter_copilot.server"):
+        sent, handler = asyncio.run(main())
+    assert handler.done() and not handler.cancelled() and handler.exception() is None
+    parked = [r for r in caplog.records if "cancelled while waiting" in r.getMessage()]
+    assert len(parked) == 1 and parked[0].levelname == "WARNING"
+    assert "'interviewer'" in parked[0].getMessage()
+    assert not any(m.get("text") and '"ready"' in m["text"] for m in sent), sent
+    assert live.streams == {} and live.lines == 0 and isinstance(live.provider, StubStt)
+
+
 def test_live_view_reports_roles_and_backlog(settings):
     a = RoleStream(Speaker.INTERVIEWER, settings, vad=FakeVad())
     view = live_view({"interviewer": a}, pending=2, lines=3, provider="stub")

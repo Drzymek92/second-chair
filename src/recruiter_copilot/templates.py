@@ -1,7 +1,9 @@
 """Named question-set templates in ``<workspace>/templates/<name>.json`` (D29, layout D28).
 
 A template is a reusable, candidate-free question bank: question wordings per language, intent,
-expected signals, requirement ids, ``assesses_language``, optionally the requirements those ids
+expected signals, requirement ids, ``assesses_language``, ``ask_language`` (D15 note 11-25; kept
+on save, cleared on apply when it is not one of the job's languages), optionally the requirements
+those ids
 point at and a timed plan. It holds NO candidate data (D28/D29):
 
 - ``save_template`` leaves out every ``cv_tailored`` question (tailored from one candidate's CV)
@@ -218,6 +220,8 @@ def apply_template(job_dir: Path, name: str, root: Path | None = None) -> list[s
         new_q = fresh_question(q)
         new_q.id = q.id if q.id not in taken else _next_id("q", taken)
         new_q.requirement_ids = [req_map.get(rid, rid) for rid in q.requirement_ids]
+        if new_q.ask_language not in spec.languages.codes():
+            new_q.ask_language = ""  # not a language of this job → the default rule (D15 11-25)
         taken.add(new_q.id)
         q_map[q.id] = new_q.id
         spec.questions.append(new_q)

@@ -165,3 +165,35 @@ def test_job_and_session_sources(tmp_path: Path) -> None:
     assert len(template.questions) == 6 and template.languages.primary == "pl"
     text = path.read_text(encoding="utf-8")
     assert '"cv"' not in text and "consent" not in text  # no candidate fields at all
+
+
+def test_templates_keep_ask_language_and_apply_drops_a_foreign_one(tmp_path: Path) -> None:
+    """#2059 (D15 note 11-25): saved and applied as set; a language the job lacks → default."""
+    qs = _questions()
+    qs[0].ask_language = "en"
+    qs[2].ask_language = "pl"
+    path, _ = save_template(tmp_path, "langs", qs, LANGS)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert [q["ask_language"] for q in raw["questions"]] == ["en", "pl"]
+    assert [q.ask_language for q in load_template(tmp_path, "langs").questions] == ["en", "pl"]
+
+    same = create_job(tmp_path, "Same languages", LANGS)
+    apply_template(same, "langs")
+    assert [q.ask_language for q in load_job(same).questions] == ["en", "pl"]
+
+    english_only = create_job(tmp_path, "English only", Languages(primary="en"))
+    spec = load_job(english_only)
+    spec.questions = [Question(id="q0", text={"en": "Existing"})]  # keeps its own languages
+    save_job(english_only, spec)
+    apply_template(english_only, "langs")
+    got = {q.id: q.ask_language for q in load_job(english_only).questions}
+    assert got == {"q0": "", "q1": "en", "q3": ""}  # "pl" is not a language of this job
+
+
+def test_an_old_template_without_ask_language_loads(tmp_path: Path) -> None:
+    path, _ = save_template(tmp_path, "old", _questions(), LANGS)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    for q in raw["questions"]:
+        q.pop("ask_language")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert [q.ask_language for q in load_template(tmp_path, "old").questions] == ["", ""]

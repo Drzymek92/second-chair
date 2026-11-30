@@ -90,6 +90,15 @@ header.top h1 { font-size: var(--fs-lg); margin: 0; font-weight: 650; min-width:
   margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn-ink);
   font-size: var(--fs-sm); font-weight: 600; overflow-wrap: anywhere;
 }
+/* D12 amendment 11-26: the per-run "Draft with" picker (only when an API key is set) */
+.draft-with .dw-opts { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.draft-with label.inline { overflow-wrap: anywhere; min-width: 0; }
+.draft-with .dw-send { display: flex; margin-top: 6px; font-weight: 600; }
+/* #2048: api picked + the local model not answering → the CV questions need the tick */
+.draft-with .dw-hint {
+  margin: 6px 0 0; padding: 6px 10px; border-radius: 6px; font-size: var(--fs-sm);
+  background: var(--warn-bg); color: var(--warn-ink); overflow-wrap: anywhere;
+}
 
 main.page { max-width: 1180px; margin: 0 auto; padding: 16px 20px 48px; display: flex; flex-direction: column; gap: 16px; }
 .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
@@ -138,13 +147,18 @@ input[type="text"], input[type="number"], input[type="date"], select, textarea {
   border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink); width: 100%; min-width: 0;
 }
 textarea { resize: vertical; min-height: 54px; line-height: 1.45; }
+/* #2052: several file pickers side by side (prepare form, interview documents) — a picker never
+   pushes the page wider than the phone (its "no file chosen" text has an intrinsic width) */
+input[type="file"] { display: block; width: 100%; max-width: 100%; min-width: 0; font-size: var(--fs-xs); color: var(--muted); }
+input[type="file"][aria-invalid="true"] { outline: 2px solid var(--danger); outline-offset: 2px; }
 input[type="checkbox"] { width: 1rem; height: 1rem; accent-color: var(--accent); margin: 0; }
 input[aria-invalid="true"], textarea[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
 @media (max-width: 800px) { input[type="text"], input[type="number"], input[type="date"], select, textarea { font-size: 1rem; } }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
 .row > .field { flex: 1 1 140px; min-width: 0; }
-.row > .field.narrow { flex: 0 1 110px; }
+.row > .field.narrow { flex: 0 1 160px; }  /* #2061/#2062: "Niderlandzki (nl)" fits */
 .field { margin: 0 0 8px; }
+.field.ask-in { max-width: 16rem; }  /* #2059 "Ask in": a short choice, not a full-width bar */
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
 fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px 10px; margin: 8px 0; min-width: 0; }
 legend { font-size: var(--fs-xs); color: var(--muted); font-weight: 650; padding: 0 4px; }
@@ -163,7 +177,7 @@ legend { font-size: var(--fs-xs); color: var(--muted); font-weight: 650; padding
 .status:empty { display: none; }
 .status.ok { border-left: 3px solid var(--answered); }
 .status.err { border-left: 3px solid var(--danger); background: var(--danger-soft); }
-.status.busy { border-left: 3px solid var(--asked); background: var(--asked-soft); }
+.status.busy, .status.warn { border-left: 3px solid var(--asked); background: var(--asked-soft); }
 /* #2043: notes on a draft (draft.warnings) — calm, dismissible, never an error */
 .notices {
   margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: var(--accent-soft);
@@ -215,13 +229,15 @@ ul.results li.err { border-left: 3px solid var(--danger); background: var(--dang
 .req, .q, .sec { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); min-width: 0; }
 .req { padding: 8px 10px; }
 .req.ungrounded { border-left: 3px dashed var(--asked); }
-.req .grid, .q .grid { display: grid; grid-template-columns: minmax(0, 1fr) 110px 90px; gap: 8px; align-items: end; }
+.req .grid, .q .grid { display: grid; grid-template-columns: minmax(0, 1fr) 140px 90px; gap: 8px; align-items: end; }
 .q .grid.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .idtag { font-variant: small-caps; color: var(--muted); font-size: var(--fs-xs); letter-spacing: .03em; font-weight: 650; }
 .sec { padding: 10px 12px; background: var(--bg); }
 .sec + .sec { margin-top: 10px; }
 .sec-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
-.sec-head h3 { margin: 0; text-transform: capitalize; flex: 1 1 auto; }
+.sec-head h3 { margin: 0; flex: 1 1 auto; }
+/* sentence case, not Title Case: Polish capitalises only the first word ("Część techniczna") */
+.sec-head h3::first-letter { text-transform: uppercase; }
 .sec-head .mins { width: 80px; }
 .q { padding: 10px 12px; margin-top: 8px; border-left: 3px solid var(--accent); }
 .q.cv { border-left-color: var(--candidate); }

@@ -232,7 +232,12 @@ def test_pages_load_the_shared_assets_in_head() -> None:
         # in <head>, not deferred: the display prefs apply before first paint (no theme flash)
         assert '<script src="/static/workspace.js"></script>' in head
         assert '<link rel="stylesheet" href="/static/workspace.css">' in head
-        assert "<title>Second Chair" in head  # D27
+        assert re.search(r"<title[^>]*>Second Chair", head)  # D27
+        # #2062: the catalogues and the i18n runtime load first (synchronously), so the prefs
+        # code in workspace.js applies the interface language before first paint
+        cats = head.index('<script src="/static/i18n/catalogues.js"></script>')
+        assert cats < head.index('<script src="/static/i18n.js"></script>')
+        assert head.index('<script src="/static/i18n.js"></script>') < head.index("workspace.js")
 
 
 def test_storage_is_display_prefs_only_under_the_cockpits_key(sources) -> None:
@@ -300,14 +305,14 @@ def test_field_errors_show_the_plain_sentence_routed_by_the_machine_form(sources
     assert "placeErrors(e, p.qOrder, p.real)" in job
     cv_accept = job[job.index('act === "accept"') :]
     assert "plainAt(e, i)" in cv_accept[:1500]  # the CV-tailored editor too
-    assert "t.messages" in _function(job, "watchTask")  # a failed generation too
+    assert "tk.messages" in _function(job, "watchTask")  # a failed generation too
 
 
 def test_draft_notes_are_a_dismissible_escaped_list_that_never_blocks_accept(sources) -> None:
     js, job = sources["workspace.js"], sources["job.html"]
     notes = _function(js, "showNotes")
     assert "escapeHtml(w)" in notes and "escapeHtml(heading)" in notes  # every note escaped
-    assert 'data-note="all"' in notes and "Dismiss" in notes
+    assert 'data-note="all"' in notes and 't("notes.dismiss")' in notes
     assert "localStorage" not in notes  # dismissing stores nothing (D14: prefs only)
     assert "disabled" not in notes  # never touches the Accept button
     html = (STATIC / "job.html").read_text(encoding="utf-8")
@@ -338,3 +343,34 @@ def test_start_interview_sends_the_cv_with_the_form_in_one_request(sources) -> N
     assert '/cv"' not in submit and 'created.name) + "/cv' not in submit  # no second request
     assert "Nothing was created" in submit
     assert 'data-act-file="cv"' in job  # "Add CV" on the row stays for later
+
+
+def test_ask_in_select_in_both_editors(sources) -> None:
+    """#2059 (D15 note 11-25): a labelled, keyboard-operable <select> of the session languages
+    beside the wordings, in the job editor (draft + bank) and the interview's CV editor; the
+    value round-trips in both payloads and a validator reason lands on it."""
+    job = sources["job.html"]
+    select = _function(job, "askSelectHtml")
+    assert (
+        "<label for=\"' + escapeHtml(id) + '\">' + escapeHtml(t(\"ed.ask_in\")) + '</label>"
+        in select
+    )
+    assert "<select id=\"' + escapeHtml(id) + '\"" in select and "ls.map(" in select
+    assert "if (ls.length < 2) return" in select  # nothing to choose with one language
+    assert "assess" in _function(job, "defaultAsk") and "ls[0]" in _function(job, "defaultAsk")
+    q_html = _function(job, "questionHtml")
+    assert (
+        'askSelectHtml("f-" + q.uid + "-ask", \'data-uid="\' + u + \'" data-field="ask"' in q_html
+    )
+    assert q_html.index("wordingsHtml") < q_html.index("askSelectHtml(")  # shown with the wordings
+    cv_html = _function(job, "cvQuestionHtml")
+    assert (
+        'askSelectHtml("cvf-" + q.uid + "-ask", \'data-uid="\' + u + \'" data-cv-field="ask"\''
+        in (cv_html)
+    )
+    assert 'ask_language: q.ask_language || ""' in _function(job, "toEdQuestion")
+    assert "ask_language: q.ask_language," in _function(job, "editorPayload")
+    assert job.count("ask_language: q.ask_language,") == 2  # bank/draft body + CV accept body
+    assert 'f === "ask"' in job and 'el.dataset.cvField === "ask"' in job  # change handlers
+    assert '/ask_language/.test(m) ? "ask"' in _function(job, "placeErrors")
+    assert "draggable" not in select and "hover" not in select

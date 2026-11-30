@@ -3,16 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Second Chair workspace</title>
+<title data-i18n="home.doc_title">Second Chair workspace</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/workspace.css">
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
 <script src="/static/workspace.js"></script>
 </head>
 <body>
 <header class="top">
   <span class="brand" id="brand">Second Chair</span>
-  <h1>Workspace</h1>
-  <span class="sub" id="root-path">loading…</span>
+  <h1 data-i18n="home.h1">Workspace</h1>
+  <span class="sub" id="root-path" data-i18n="common.loading">Loading…</span>
   <div class="toolbar" id="display-host"></div>
   <p class="disclosure" id="disclosure"></p>
 </header>
@@ -21,67 +23,67 @@
   <div class="cols">
     <div>
       <section class="card" aria-labelledby="jobs-h">
-        <h2 id="jobs-h">Jobs and interviews</h2>
-        <div id="jobs" aria-live="polite"><p class="empty">Loading…</p></div>
+        <h2 id="jobs-h" data-i18n="home.jobs_h">Jobs and interviews</h2>
+        <div id="jobs" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
       </section>
     </div>
     <div style="display:flex;flex-direction:column;gap:16px">
       <section class="card" aria-labelledby="new-h">
-        <h2 id="new-h">New job</h2>
+        <h2 id="new-h" data-i18n="home.new_h">New job</h2>
         <form id="new-job" autocomplete="off">
           <div class="field">
-            <label for="nj-title">Job title</label>
-            <input type="text" id="nj-title" name="title" required maxlength="200" placeholder="e.g. Backend Developer (Python)">
+            <label for="nj-title" data-i18n="home.nj_title">Job title</label>
+            <input type="text" id="nj-title" name="title" required maxlength="200"
+              data-i18n-attr="placeholder=home.nj_title_ph" placeholder="e.g. Backend Developer (Python)">
           </div>
           <div class="row">
             <div class="field narrow">
-              <label for="nj-primary">Main language</label>
-              <input type="text" id="nj-primary" value="pl" maxlength="3" aria-describedby="nj-lang-help">
+              <label for="nj-primary" data-i18n="lang.main">Main language</label>
+              <select id="nj-primary" aria-describedby="nj-lang-help"></select>
             </div>
             <div class="field narrow">
-              <label for="nj-secondary">Second language</label>
-              <input type="text" id="nj-secondary" value="en" maxlength="3" aria-describedby="nj-lang-help">
+              <label for="nj-secondary" data-i18n="lang.second">Second language</label>
+              <select id="nj-secondary" aria-describedby="nj-lang-help"></select>
             </div>
             <div class="field narrow">
-              <label for="nj-assess">Assess language</label>
-              <select id="nj-assess">
-                <option value="">none</option>
-                <option value="primary">main</option>
-                <option value="secondary" selected>second</option>
-              </select>
+              <label for="nj-assess" data-i18n="lang.assess">Assessed language</label>
+              <select id="nj-assess"></select>
             </div>
           </div>
-          <p class="muted" id="nj-lang-help">Language codes such as pl, en. Questions get a wording in each.</p>
-          <div class="actions"><button type="submit" class="primary">Create job</button></div>
+          <p class="muted" id="nj-lang-help" data-i18n="home.lang_help">Questions get a wording in each interview language; the assessed language gets a language check.</p>
+          <div class="actions"><button type="submit" class="primary" data-i18n="home.create">Create job</button></div>
           <p class="status" id="nj-status" role="status"></p>
         </form>
       </section>
       <section class="card" aria-labelledby="tpl-h">
-        <h2 id="tpl-h">Templates</h2>
-        <div id="templates"><p class="empty">Loading…</p></div>
+        <h2 id="tpl-h" data-i18n="home.tpl_h">Templates</h2>
+        <div id="templates"><p class="empty" data-i18n="common.loading">Loading…</p></div>
         <p class="status" id="tpl-status" role="status"></p>
       </section>
       <section class="card" aria-labelledby="rep-h">
-        <h2 id="rep-h">Reports</h2>
-        <div id="reports"><p class="empty">Loading…</p></div>
+        <h2 id="rep-h" data-i18n="home.rep_h">Reports</h2>
+        <div id="reports"><p class="empty" data-i18n="common.loading">Loading…</p></div>
       </section>
     </div>
   </div>
 </main>
 <script>
 "use strict";
+window.scI18n.apply();
 let WS = null;
+// #2061: the New job form's languages — pl + en, English assessed, until the user picks
+const NJ_DEFAULT = { primary: "pl", secondary: "en", assess_language: "en" };
 
 // Naming rule (tests/test_workspace_pages.py): a value spliced into markup is escapeHtml(…)'d;
 // a helper that returns ready markup is named …Html.
 function statusChipHtml(iv) {
-  return '<span class="chip">' + escapeHtml(iv.status) + '</span>' +
-    (iv.served ? ' <span class="chip info">in cockpit</span>' : '');
+  return '<span class="chip">' + escapeHtml(statusLabel(iv.status)) + '</span>' +
+    (iv.served ? ' <span class="chip info">' + escapeHtml(t("chip.in_cockpit")) + '</span>' : '');
 }
 function consentChipHtml(iv) {
   return iv.consent_ok
-    ? '<span class="chip ok">consent ok</span>'
-    : '<span class="chip warn">consent missing</span>';
+    ? '<span class="chip ok">' + escapeHtml(t("chip.consent_ok")) + '</span>'
+    : '<span class="chip warn">' + escapeHtml(t("chip.consent_missing")) + '</span>';
 }
 function reportLinksHtml(iv) {
   if (!iv.reports.length) return '<span class="muted">—</span>';
@@ -90,58 +92,61 @@ function reportLinksHtml(iv) {
 }
 function interviewRowsHtml(job) {
   if (!job.interviews.length) {
-    return '<p class="empty">No interviews yet — open the job to start one.</p>';
+    return '<p class="empty">' + escapeHtml(t("home.iv_empty")) + '</p>';
   }
   const rowsHtml = job.interviews.map((iv) =>
-    '<tr><td data-label="Date">' + escapeHtml(iv.date) + '</td>' +
-    '<td data-label="Candidate">' + escapeHtml(iv.candidate) + '</td>' +
-    '<td data-label="Status">' + statusChipHtml(iv) + '</td>' +
-    '<td data-label="Consent">' + consentChipHtml(iv) + '</td>' +
-    '<td data-label="Reports">' + reportLinksHtml(iv) + '</td></tr>').join("");
-  return '<table class="iv"><thead><tr><th scope="col">Date</th><th scope="col">Candidate</th>' +
-    '<th scope="col">Status</th><th scope="col">Consent</th><th scope="col">Reports</th></tr></thead><tbody>' +
+    '<tr><td data-label="' + escapeHtml(t("col.date")) + '">' + escapeHtml(iv.date) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.candidate")) + '">' + escapeHtml(iv.candidate) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.status")) + '">' + statusChipHtml(iv) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.consent")) + '">' + consentChipHtml(iv) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.reports")) + '">' + reportLinksHtml(iv) + '</td></tr>').join("");
+  return '<table class="iv"><thead><tr><th scope="col">' + escapeHtml(t("col.date")) + '</th>' +
+    '<th scope="col">' + escapeHtml(t("col.candidate")) + '</th>' +
+    '<th scope="col">' + escapeHtml(t("col.status")) + '</th>' +
+    '<th scope="col">' + escapeHtml(t("col.consent")) + '</th>' +
+    '<th scope="col">' + escapeHtml(t("col.reports")) + '</th></tr></thead><tbody>' +
     rowsHtml + '</tbody></table>';
 }
 function jobLangsHtml(job) {
   const l = job.languages || {};
   let s = escapeHtml(l.primary || "");
   if (l.secondary) s += " + " + escapeHtml(l.secondary);
-  if (l.assess_language) s += " · assesses " + escapeHtml(l.assess_language);
+  if (l.assess_language) s += escapeHtml(t("home.assesses", { lang: l.assess_language }));
   return s;
 }
 
 function renderJobs() {
   const host = document.getElementById("jobs");
   if (!WS.jobs.length) {
+    const stepsHtml = [1, 2, 3, 4, 5].map((i) => '<li>' + escapeHtml(t("home.step" + i)) + '</li>').join("");
     host.innerHTML =
-      '<p><strong>No jobs yet.</strong> This workspace is empty. To prepare an interview:</p>' +
-      '<ol class="steps"><li>Create a job (right) — title and languages.</li>' +
-      '<li>Drop the job offer (PDF, DOCX, MD or TXT) or paste its text.</li>' +
-      '<li>Generate a draft of requirements, questions and a timed plan — then edit and accept it.</li>' +
-      '<li>Start an interview: candidate, optional CV, the candidate&#39;s consent.</li>' +
-      '<li>Open the cockpit for the call; reports appear here afterwards.</li></ol>';
+      '<p><strong>' + escapeHtml(t("home.empty_strong")) + '</strong> ' + escapeHtml(t("home.empty_lead")) + '</p>' +
+      '<ol class="steps">' + stepsHtml + '</ol>';
     return;
   }
   host.innerHTML = '<ul class="plain">' + WS.jobs.map((job) =>
     '<li class="item"><div class="top"><h3><a href="/job/' + escapeHtml(encodeURIComponent(job.slug)) + '">' +
     escapeHtml(job.title) + '</a></h3><span class="meta">' + jobLangsHtml(job) + '</span></div>' +
-    '<p class="meta">' + escapeHtml(job.questions) + ' question(s) in the bank · ' +
-    escapeHtml(job.offer_docs) + ' offer document(s)' +
-    (job.has_draft ? ' · <span class="chip warn">draft waiting for review</span>' : '') + '</p>' +
+    '<p class="meta">' + escapeHtml(t("count.questions_in_bank", { n: job.questions })) + ' · ' +
+    escapeHtml(t("count.offer_docs", { n: job.offer_docs })) +
+    (job.has_draft ? ' · <span class="chip warn">' + escapeHtml(t("chip.draft_waiting")) + '</span>' : '') + '</p>' +
     interviewRowsHtml(job) + '</li>').join("") + '</ul>';
 }
 
 function renderTemplates() {
   const host = document.getElementById("templates");
   if (!WS.templates.length) {
-    host.innerHTML = '<p class="empty">No templates yet. Save a job&#39;s accepted questions as a template from its page.</p>';
+    host.innerHTML = '<p class="empty">' + escapeHtml(t("home.tpl_empty")) + '</p>';
     return;
   }
-  host.innerHTML = '<ul class="plain">' + WS.templates.map((t) =>
-    '<li class="item" data-tpl="' + escapeHtml(t.slug) + '"><div class="top"><h3>' + escapeHtml(t.name) + '</h3>' +
-    '<span class="meta">' + escapeHtml(t.questions) + ' question(s)' + (t.has_plan ? ' · plan' : '') + '</span></div>' +
-    '<div class="actions"><button type="button" class="small" data-act="show" data-tpl="' + escapeHtml(t.slug) + '" aria-expanded="false">Show</button>' +
-    '<button type="button" class="small danger" data-act="delete" data-tpl="' + escapeHtml(t.slug) + '">Delete…</button></div>' +
+  host.innerHTML = '<ul class="plain">' + WS.templates.map((tp) =>
+    '<li class="item" data-tpl="' + escapeHtml(tp.slug) + '"><div class="top"><h3>' + escapeHtml(tp.name) + '</h3>' +
+    '<span class="meta">' + escapeHtml(t("count.questions", { n: tp.questions })) +
+    (tp.has_plan ? escapeHtml(t("home.tpl_plan")) : '') + '</span></div>' +
+    '<div class="actions"><button type="button" class="small" data-act="show" data-tpl="' + escapeHtml(tp.slug) + '" aria-expanded="false">' +
+    escapeHtml(t("common.show")) + '</button>' +
+    '<button type="button" class="small danger" data-act="delete" data-tpl="' + escapeHtml(tp.slug) + '">' +
+    escapeHtml(t("home.tpl_delete")) + '</button></div>' +
     '<div class="tpl-body" hidden></div></li>').join("") + '</ul>';
 }
 
@@ -151,13 +156,39 @@ function renderReports() {
   WS.jobs.forEach((job) => job.interviews.forEach((iv) => iv.reports.forEach((r) =>
     all.push({ job: job, iv: iv, r: r }))));
   if (!all.length) {
-    host.innerHTML = '<p class="empty">No reports yet. A report appears next to its interview after the analysis runs.</p>';
+    host.innerHTML = '<p class="empty">' + escapeHtml(t("home.rep_empty")) + '</p>';
     return;
   }
   host.innerHTML = '<ul class="plain">' + all.map((x) =>
     '<li class="item"><a href="' + escapeHtml(x.r.url) + '" target="_blank" rel="noopener">' + escapeHtml(x.r.name) +
     '</a><div class="meta">' + escapeHtml(x.job.title) + ' · ' + escapeHtml(x.iv.date) + ' · ' +
     escapeHtml(x.iv.candidate) + '</div></li>').join("") + '</ul>';
+}
+
+function renderHeader() {
+  document.getElementById("root-path").textContent = WS.root;
+  document.getElementById("disclosure").textContent = disclosureText(WS.disclosure);
+  const si1 = document.getElementById("si1");
+  const line = si1Text(WS.disclosure);
+  si1.hidden = !line;
+  si1.textContent = line;
+}
+
+function renderNewJobLanguages() {
+  const p = document.getElementById("nj-primary");
+  const s = document.getElementById("nj-secondary");
+  const a = document.getElementById("nj-assess");
+  const cur = p.options.length
+    ? { primary: p.value, secondary: s.value, assess_language: a.value } : NJ_DEFAULT;
+  fillLanguageSelects(p, s, a, cur);
+}
+
+function renderAll() {
+  renderHeader();
+  renderNewJobLanguages();
+  renderJobs();
+  renderTemplates();
+  renderReports();
 }
 
 async function refresh() {
@@ -167,31 +198,23 @@ async function refresh() {
     document.getElementById("jobs").innerHTML = '<p class="status err">' + escapeHtml(errText(e)) + '</p>';
     return;
   }
-  document.getElementById("root-path").textContent = WS.root;
-  const d = WS.disclosure;
-  document.getElementById("disclosure").textContent =
-    "Profile " + d.profile + " · drafts by " + d.chat_provider +
-    (d.data_left_machine ? " — documents leave this machine" : " — nothing leaves this machine");
-  const si1 = document.getElementById("si1");
-  si1.hidden = !d.line;
-  si1.textContent = d.line || "";
-  renderJobs();
-  renderTemplates();
-  renderReports();
+  setLanguageList(WS.languages);
+  renderAll();
 }
+
+bindLanguageSelects(document.getElementById("nj-primary"), document.getElementById("nj-secondary"),
+  document.getElementById("nj-assess"));
 
 document.getElementById("new-job").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const st = document.getElementById("nj-status");
-  const primary = document.getElementById("nj-primary").value.trim();
-  const secondary = document.getElementById("nj-secondary").value.trim();
-  const which = document.getElementById("nj-assess").value;
-  const assess = which === "primary" ? primary : (which === "secondary" ? secondary : "");
-  setStatus(st, "busy", "Creating…");
+  setStatus(st, "busy", t("home.creating"));
   try {
     const r = await api("POST", "/api/jobs", {
       title: document.getElementById("nj-title").value,
-      primary: primary, secondary: secondary, assess_language: assess,
+      primary: document.getElementById("nj-primary").value,
+      secondary: document.getElementById("nj-secondary").value,
+      assess_language: document.getElementById("nj-assess").value,
     });
     window.location.href = r.url;
   } catch (e) {
@@ -210,36 +233,38 @@ document.getElementById("templates").addEventListener("click", async (ev) => {
     if (!body.hidden) {
       body.hidden = true;
       b.setAttribute("aria-expanded", "false");
-      b.textContent = "Show";
+      b.textContent = t("common.show");
       return;
     }
     try {
-      const t = await api("GET", "/api/templates/" + encodeURIComponent(slug));
-      const lang = (t.languages && t.languages.primary) || "en";
-      body.innerHTML = '<ol class="tpl-qs">' + t.questions.map((q) =>
+      const tp = await api("GET", "/api/templates/" + encodeURIComponent(slug));
+      const lang = (tp.languages && tp.languages.primary) || "en";
+      body.innerHTML = '<ol class="tpl-qs">' + tp.questions.map((q) =>
         '<li>' + escapeHtml((q.text && (q.text[lang] || Object.values(q.text)[0])) || q.id) + '</li>').join("") + '</ol>';
       body.hidden = false;
       b.setAttribute("aria-expanded", "true");
-      b.textContent = "Hide";
+      b.textContent = t("common.hide");
     } catch (e) {
       setStatus(st, "err", errText(e));
     }
     return;
   }
   if (b.dataset.act === "delete") {
-    const ok = await confirmDialog("Delete template?",
-      "The template file is deleted. Jobs that used it keep their questions.", "Delete template",
+    const ok = await confirmDialog(t("home.tpl_del_title"), t("home.tpl_del_body"), t("home.tpl_del_confirm"),
       "templates/" + slug + ".json");
     if (!ok) return;
     try {
       await api("DELETE", "/api/templates/" + encodeURIComponent(slug));
-      setStatus(st, "ok", "Template deleted.");
+      setStatus(st, "ok", t("home.tpl_deleted"));
       await refresh();
     } catch (e) {
       setStatus(st, "err", errText(e));
     }
   }
 });
+
+// #2062: a language switch re-renders in place — no reload, no refetch
+window.scI18n.onChange(() => { if (WS) renderAll(); });
 
 mountDisplayControl(document.getElementById("display-host"));
 refresh();

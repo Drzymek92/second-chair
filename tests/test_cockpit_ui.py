@@ -138,7 +138,7 @@ def test_storage_is_ui_prefs_only_and_every_access_is_guarded(html: str) -> None
 
 def test_cockpit_title_and_header_say_second_chair_but_prefs_key_is_kept(html: str) -> None:
     """D27: user-visible name is Second Chair; the storage key keeps its old name (D14 prefs)."""
-    assert re.search(r"<title>Second Chair cockpit</title>", html)
+    assert re.search(r'<title data-i18n="cockpit.doc_title">Second Chair cockpit</title>', html)
     assert '<span class="brand" id="brand">Second Chair</span>' in html
     assert '"recruiter-copilot.cockpit.prefs"' in html
     assert "recruiter-copilot analyse" not in html  # commands shown use the new name
@@ -150,11 +150,95 @@ def test_replaying_pill_resets_when_the_replay_ends_or_fails(html: str) -> None:
     render = script[script.index("function render(state)") :]
     assert "syncReplay(state.replay)" in render[: render.index("\n}\n")]
     sync = script[script.index("function syncReplay(") : script.index("function endReplay(")]
-    assert 'setLive("replaying…", true)' in sync and "if (!replayOn) return;" in sync
+    # #2062: the pill text is a catalogue key ("replaying…" / "live" in en.json)
+    assert 'setLive("cockpit.replaying", true)' in sync and "if (!replayOn) return;" in sync
     end = script[script.index("function endReplay(") :]
     end = end[: end.index("\n}\n")]
-    assert 'setLive("live", true)' in end and "disabled = false" in end  # back to idle
+    assert 'setLive("cockpit.live", true)' in end and "disabled = false" in end  # back to idle
     click = script[script.index('$("replay-btn").addEventListener("click"') :]
     click = click[: click.index("\n  });")]
     assert "if (!r.ok)" in click and "catch (e)" in click and click.count("endReplay(") == 2
     assert "setTimeout" not in click  # no blind timer re-enabling the button mid-replay
+
+
+def _script(html: str) -> str:
+    return "\n".join(re.findall(r"<script>(.*?)</script>", html, flags=re.S))
+
+
+# ── #2059 ask-in language / #2060 layout during the interview ───────────────────────────────
+
+
+def test_questions_lead_with_the_ask_language_and_toggle_by_a_button(html: str) -> None:
+    script = _script(html)
+    render = script[script.index("function renderQuestions(") :]
+    render = render[: render.index("\n}\n")]
+    assert "wordingHtml(q)" in render and "escapeHtml(q.text)" not in render
+    wording = script[
+        script.index("function wordingHtml(") : script.index("function renderQuestions(")
+    ]
+    assert "q.wordings" in wording and 'lang="' in wording  # screen readers get the language
+    assert 'data-action="toggle-wording"' in wording and "<button" in wording  # not hover-only
+    assert "lang-tag ask" in wording
+    click = script[script.index('$("questions").addEventListener("click"') :]
+    assert 'btn.dataset.action === "toggle-wording"' in click[: click.index("\n  });")]
+
+
+def test_independent_scroll_containers_exist(tags, html: str) -> None:
+    css = _css(html)
+    ids = [a.get("id") for _, a in tags]
+    # the bank: its own scroller, sticky header holding the title + counts, then the questions
+    _, bank = _by_id(tags, "bank-scroll")
+    assert "scroller" in (bank.get("class") or "")
+    assert ids.index("bank-panel") < ids.index("bank-scroll") < ids.index("tracker-h")
+    assert ids.index("tracker-h") < ids.index("counts") < ids.index("questions")
+    assert re.search(r"\.bank-head \{[^}]*position: sticky", css)
+    for el_id in ("transcript", "proposals", "pack-answers"):
+        assert "scroller" in (_by_id(tags, el_id)[1].get("class") or ""), el_id
+    assert re.search(r"\.scroller \{[^}]*position: relative;[^}]*overflow-y: auto", css)
+    assert re.search(r"#proposals, #pack-answers \{ max-height", css)
+    wide = re.search(r"@media \(min-width: 801px\) \{(.*?)\n  \}", css, flags=re.S)
+    assert wide, "wide screens: the cockpit fills the viewport"
+    assert "height: 100dvh" in wide.group(1)
+    assert re.search(r"#bank-panel > #bank-scroll \{ flex: 1 1 auto; min-height: 0;", wide.group(1))
+    assert "#app[hidden] { display: none; }" in css  # the flex #app still hides behind the gate
+    assert "max-height: 62vh" not in css  # the old page-scrolling transcript is gone
+
+
+def test_transcript_is_newest_first_keyed_and_announced_once(tags, html: str) -> None:
+    css = _css(html)
+    script = _script(html)
+    tag, tx = _by_id(tags, "transcript")
+    assert tag == "ul" and "aria-live" not in tx  # patched in place: the list itself is quiet
+    assert tx.get("tabindex") == "0"  # a keyboard user can scroll it
+    _, live = _by_id(tags, "transcript-announce")
+    assert live.get("aria-live") == "polite"
+    _, btn = _by_id(tags, "new-lines")
+    assert "hidden" in btn and btn.get("type") == "button"
+    assert re.search(r"#transcript \{[^}]*overflow-anchor: none", css)
+    render = script[script.index("function renderTranscript(") :]
+    render = render[: render.index("\n}\n")]
+    assert "innerHTML = lastTranscript" not in render  # no wholesale rebuild per broadcast
+    assert "newestFirst()" in render and "insertBefore" in render
+    assert "tx.announced" in render and "announceLines(fresh)" in render
+    assert "firstVisibleLine(el)" in render  # a reader who scrolled away is anchored
+    assert "el.scrollTop = el.scrollHeight" not in render  # no unconditional jump to the end
+
+
+def test_transcript_order_is_a_display_pref_under_the_one_key(tags, html: str) -> None:
+    assert _radio_values(tags, "order") == ["newest", "oldest"]
+    head = html.split("</head>", 1)[0]
+    assert 'order: ["newest", "oldest"]' in head and 'order: "newest"' in head
+    assert 'root.setAttribute("data-order", p.order)' in head
+    script = _script(html)
+    settings = script[script.index("function initSettings(") :]
+    assert (
+        'if (el.name === "order") renderTranscript(lastTranscript, { reorder: true })' in settings
+    )
+
+
+def test_focus_restore_keeps_the_page_still(html: str) -> None:
+    script = _script(html)
+    restore = script[script.index("function restoreNotesFocus(") :]
+    restore = restore[: restore.index("\n}\n")]
+    assert "focus({ preventScroll: true })" in restore and ".focus();" not in restore
+    assert "if (saved.inView) keepInView(" in restore  # only what the interviewer could see

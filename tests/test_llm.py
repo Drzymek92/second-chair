@@ -313,6 +313,33 @@ def test_reasoning_effort_reaches_the_wire_only_when_set(monkeypatch) -> None:
     assert body == {**_LOCAL_DEFAULT_BODY, "reasoning_effort": "none"}
 
 
+def _prep_send(api: bool, **changes: object):
+    """``send`` for ``_capture_wire_body``: one prep-provider call on the capture server (#2047)."""
+    import dataclasses
+
+    from recruiter_copilot.llm import build_prep_chat_provider
+
+    def send(provider: object) -> None:
+        settings = dataclasses.replace(provider.settings, **changes)  # type: ignore[attr-defined]
+        chat = build_prep_chat_provider(settings, use_api=api)
+        chat.complete("PROMPT", system="SYSTEM", max_tokens=900)
+
+    return send
+
+
+def test_default_prep_request_is_byte_identical_and_thinking_off_adds_only_the_effort(
+    monkeypatch,
+) -> None:
+    """#2047: PREP_THINKING unset/on → the exact pre-#2047 local body; off → + reasoning_effort."""
+    assert _capture_wire_body(monkeypatch, {}, send=_prep_send(False)) == _LOCAL_DEFAULT_BODY
+    on = _capture_wire_body(monkeypatch, {}, send=_prep_send(False, prep_thinking=True))
+    assert on == _LOCAL_DEFAULT_BODY
+    off = _capture_wire_body(monkeypatch, {}, send=_prep_send(False, prep_thinking=False))
+    assert off == {**_LOCAL_DEFAULT_BODY, "reasoning_effort": "none"}
+    api = _capture_wire_body(monkeypatch, {}, api=True, send=_prep_send(True, prep_thinking=False))
+    assert api == _PRE_2012_BODY  # the api prep request ignores the setting
+
+
 def test_client_kwargs_add_reasoning_effort_only_when_configured() -> None:
     assert OllamaProvider(Settings()).client_kwargs(900) == {}  # #2019: cap not sent locally
     assert OllamaProvider(Settings()).client_kwargs() == {}

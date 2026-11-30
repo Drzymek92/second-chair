@@ -326,6 +326,138 @@ def test_serve_port_absent_falls_back_unchanged(monkeypatch, tmp_path: Path) -> 
     assert settings_from_args(args).port == 9200
 
 
+# ── #2048 F5: serve flags for #2063's opt-in STT settings ────────────────────────────────────
+
+_STT_FLAG_VALUES = {
+    "stt_context_prompt": ("--stt-context-prompt", "STT_CONTEXT_PROMPT", "1", True),
+    "stt_context_max_chars": ("--stt-context-max-chars", "STT_CONTEXT_MAX_CHARS", "60", 60),
+    "stt_context_max_seconds": ("--stt-context-max-seconds", "STT_CONTEXT_MAX_SECONDS", "4", 4.0),
+    "stt_model_interviewer": ("--stt-model-interviewer", "STT_MODEL_INTERVIEWER", "small", "small"),
+    "stt_model_candidate": ("--stt-model-candidate", "STT_MODEL_CANDIDATE", "medium", "medium"),
+    "stt_language_unsure_mode": (
+        "--stt-language-unsure-mode",
+        "STT_LANGUAGE_UNSURE_MODE",
+        "sticky",
+        "sticky",
+    ),
+    "stt_language_unsure_seconds": (
+        "--stt-language-unsure-seconds",
+        "STT_LANGUAGE_UNSURE_SECONDS",
+        "3",
+        3.0,
+    ),
+    "stt_language_unsure_prob": (
+        "--stt-language-unsure-prob",
+        "STT_LANGUAGE_UNSURE_PROB",
+        "0.8",
+        0.8,
+    ),
+    "stt_language_sticky_override_prob": (
+        "--stt-language-sticky-override-prob",
+        "STT_LANGUAGE_STICKY_OVERRIDE_PROB",
+        "0.95",
+        0.95,
+    ),
+    "segment_merge_short_seconds": (
+        "--segment-merge-short-seconds",
+        "SEGMENT_MERGE_SHORT_SECONDS",
+        "1.2",
+        1.2,
+    ),
+    "segment_merge_max_gap_seconds": (
+        "--segment-merge-max-gap-seconds",
+        "SEGMENT_MERGE_MAX_GAP_SECONDS",
+        "0.7",
+        0.7,
+    ),
+    "segment_merge_max_wait_seconds": (
+        "--segment-merge-max-wait-seconds",
+        "SEGMENT_MERGE_MAX_WAIT_SECONDS",
+        "5",
+        5.0,
+    ),
+}
+
+
+def test_every_2063_stt_setting_is_a_serve_flag_named_after_its_env_var() -> None:
+    assert set(_STT_FLAG_VALUES) == set(config.STT_SERVE_FIELDS)
+    for name, (flag, env, _raw, _want) in _STT_FLAG_VALUES.items():
+        assert config.ENV_MAP[env] == name and flag == "--" + env.lower().replace("_", "-")
+
+
+def test_serve_stt_flags_defaults_unchanged(monkeypatch, tmp_path: Path) -> None:
+    for _flag, env, _raw, _want in _STT_FLAG_VALUES.values():
+        monkeypatch.delenv(env, raising=False)
+    s, d = _serve_settings(tmp_path), config.Settings()
+    for name in config.STT_SERVE_FIELDS:
+        assert getattr(s, name) == getattr(d, name), name
+    assert s.stt_context_prompt is False and s.segment_merge_short_seconds == 0.0
+    assert s.stt_language_unsure_mode == "off"
+
+
+def test_serve_stt_flags_precedence_cli_env_config_default(monkeypatch, tmp_path: Path) -> None:
+    """CLI > env > config file > default, for every #2063 STT setting."""
+    other = {  # a second non-default value per setting: env differs from the config file
+        "stt_context_prompt": ("0", False),
+        "stt_context_max_chars": ("70", 70),
+        "stt_context_max_seconds": ("5", 5.0),
+        "stt_model_interviewer": ("base", "base"),
+        "stt_model_candidate": ("base", "base"),
+        "stt_language_unsure_mode": ("rescore", "rescore"),
+        "stt_language_unsure_seconds": ("2", 2.0),
+        "stt_language_unsure_prob": ("0.7", 0.7),
+        "stt_language_sticky_override_prob": ("0.99", 0.99),
+        "segment_merge_short_seconds": ("0.9", 0.9),
+        "segment_merge_max_gap_seconds": ("0.4", 0.4),
+        "segment_merge_max_wait_seconds": ("6", 6.0),
+    }
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "".join(f"{env}={raw}\n" for _f, env, raw, _w in _STT_FLAG_VALUES.values()),
+        encoding="utf-8",
+    )
+    for _flag, env, _raw, _want in _STT_FLAG_VALUES.values():
+        monkeypatch.delenv(env, raising=False)
+    base = ["serve", "any_dir", "--env-file", str(env_file)]
+    from_file = settings_from_args(build_parser().parse_args(base))
+    for name, (_flag, _env, _raw, want) in _STT_FLAG_VALUES.items():
+        assert getattr(from_file, name) == want, name  # config file beats the default
+    for name, (_flag, env, _raw, _want) in _STT_FLAG_VALUES.items():
+        monkeypatch.setenv(env, other[name][0])
+    from_env = settings_from_args(build_parser().parse_args(base))
+    for name in config.STT_SERVE_FIELDS:
+        assert getattr(from_env, name) == other[name][1], name  # env beats the file
+    argv = list(base)
+    for name, (flag, _env, raw, _want) in _STT_FLAG_VALUES.items():
+        argv += [flag] if name == "stt_context_prompt" else [flag, raw]
+    from_cli = settings_from_args(build_parser().parse_args(argv))
+    for name, (_flag, _env, _raw, want) in _STT_FLAG_VALUES.items():
+        assert getattr(from_cli, name) == want, name  # CLI beats env
+    off = settings_from_args(build_parser().parse_args([*argv, "--no-stt-context-prompt"]))
+    assert off.stt_context_prompt is False
+
+
+def test_serve_stt_flags_are_validated_like_the_env(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):  # argparse: not a mode
+        build_parser().parse_args(["serve", "--stt-language-unsure-mode", "maybe"])
+    with pytest.raises(SettingsError, match="STT_LANGUAGE_UNSURE_PROB=1.5 must be within 0..1"):
+        _serve_settings(tmp_path, "--stt-language-unsure-prob", "1.5")
+
+
+def test_workspace_home_passes_the_effective_stt_values_to_each_cockpit(tmp_path: Path) -> None:
+    from recruiter_copilot.workspace_app import CockpitChildren
+
+    s = config.Settings(stt_context_prompt=True, segment_merge_short_seconds=1.2)
+    cmd = CockpitChildren(s, popen=lambda cmd: None).command(tmp_path, 8766)
+    assert "--stt-context-prompt" in cmd
+    assert cmd[cmd.index("--segment-merge-short-seconds") + 1] == "1.2"
+    child = settings_from_args(build_parser().parse_args(cmd[3:] + ["--env-file", "none"]))
+    for name in config.STT_SERVE_FIELDS:
+        assert getattr(child, name) == getattr(s, name), name
+    plain = CockpitChildren(config.Settings(), popen=lambda cmd: None).command(tmp_path, 8766)
+    assert "--no-stt-context-prompt" in plain
+
+
 def test_serve_out_of_range_port_flag_is_refused(tmp_path: Path) -> None:
     """``--port`` goes through the same validation as PORT — no CLI bypass of the range check."""
     with pytest.raises(SettingsError, match="out of range"):

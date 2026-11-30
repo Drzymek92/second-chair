@@ -35,12 +35,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from . import ui_i18n
 from .config import Settings
 from .info_pack import InfoPackIndex, PackAnswer, answer_transcript, split_sections
 from .live import (
+    KEPT_AUDIO_DIR,
     LiveCapture,
     LiveProtocolError,
     capture_clock_base,
@@ -54,6 +56,7 @@ from .matcher import Proposal, QuestionIndex, propose_for_line
 from .models import (
     ALLOWED_TRANSITIONS,
     AnswerSpan,
+    Languages,
     Question,
     QuestionState,
     Session,
@@ -76,6 +79,8 @@ logger = logging.getLogger("recruiter_copilot.server")
 
 STATIC_DIR = Path(__file__).parent / "static"
 COCKPIT_HTML = STATIC_DIR / "cockpit.html"
+I18N_JS = STATIC_DIR / "i18n.js"  # #2062 interface-language runtime (catalogues: ui_i18n)
+JS_TYPE = "text/javascript; charset=utf-8"
 # #2023: bound on uvicorn's graceful drain (its default is unbounded). Under docker stop's 10 s.
 GRACEFUL_SHUTDOWN_S = 5
 # #2027: bound on decoding the live STT backlog at shutdown, before the transcript is persisted
@@ -118,11 +123,20 @@ def answer_span_view(span: AnswerSpan) -> dict[str, Any]:
     }
 
 
-def question_view(q: Question, primary: str) -> dict[str, Any]:
-    """One question row for the tracker, with the transitions the UI may offer next (D16)."""
+def question_view(q: Question, languages: Languages) -> dict[str, Any]:
+    """One question row for the tracker, with the transitions the UI may offer next (D16).
+
+    D15 note 11-25 (#2059): ``ask_language`` is the language the interviewer asks it in (the
+    question's own, or the default rule); ``text`` is the wording in it and ``wordings`` lists
+    every wording, that one first — the cockpit shows it first and toggles to the others."""
+    ask = q.ask_in(languages)
     return {
         "id": q.id,
-        "text": q.wording(primary),
+        "text": q.wording(ask),
+        "ask_language": ask,
+        "wordings": [
+            {"lang": lang, "text": text} for lang, text in q.wordings_for_asking(languages)
+        ],
         "intent": q.intent,
         "requirement_ids": list(q.requirement_ids),
         "assesses_language": q.assesses_language,
@@ -150,7 +164,6 @@ def session_state(
     else the latest candidate questions with their verbatim section or "not in pack";
     ``dismissed_pack`` holds the answer keys the interviewer has waved off.
     """
-    primary = session.languages.primary
     proposals = compute_proposals(session, transcript, settings, dismissed)
     return {
         "session_id": session.id,
@@ -167,7 +180,7 @@ def session_state(
             "secondary": session.languages.secondary,
             "assess_language": session.languages.assess_language,
         },
-        "questions": [question_view(q, primary) for q in session.questions],
+        "questions": [question_view(q, session.languages) for q in session.questions],
         "counts": session.counts(),
         "transcript": [to_dict(line) for line in transcript],
         "proposals": [p.as_dict() for p in proposals],
@@ -492,6 +505,9 @@ class Cockpit:
     replay_error: str = ""  # #2043: why the last replay stopped early ("" = it did not)
     _subscribers: set[asyncio.Queue] = field(default_factory=set)
     _finish_task: asyncio.Task | None = None
+    # #2048: the running /replay task — the event loop holds tasks weakly, so a task nobody
+    # references could be garbage-collected mid-run
+    replay_task: asyncio.Task | None = None
 
     @property
     def consent_ok(self) -> bool:
@@ -507,7 +523,12 @@ class Cockpit:
             live["saved"] = self.transcript_saved
             live["prior_lines"] = self.prior_lines
         state["live"] = live
-        state["replay"] = {"running": self.replay_running, "error": self.replay_error}
+        state["replay"] = {
+            "running": self.replay_running,
+            "error": self.replay_error,
+            # #2062: a broadcast has no request language — the Polish form rides along
+            "error_pl": ui_i18n.localize(self.replay_error, "pl"),
+        }
         return state
 
     def seed_prior_lines(self, prior: list[TranscriptLine]) -> int:
@@ -682,6 +703,44 @@ async def run_replay(cockpit: Cockpit, delay: float = 0.0) -> int:
 # ── FastAPI app ─────────────────────────────────────────────────────────────────────────────
 
 
+async def _provider_or_close(ws: WebSocket, live: LiveCapture) -> bool:
+    """#2050: wait for the STT provider WHILE reading the socket. ``True`` = the provider is
+    ready; ``False`` = the socket closed first (the client left, or uvicorn's 1012 at shutdown).
+
+    Before, the handler awaited only the load, so a close during a slow first load went unseen:
+    it ended on the close if the load happened to finish inside uvicorn's 5 s graceful bound,
+    or was cancelled at the bound otherwise — and for a client close it then opened a stream for
+    a gone client and fed it audio queued before ``ready``. Now the close always wins, at once.
+    Frames sent before ``ready`` break the protocol and are dropped (counted in one INFO line).
+    The load itself is shared and shielded (#2032): leaving here never cancels it. A failed
+    load raises here, as before."""
+    load = asyncio.ensure_future(live.ensure_provider())
+    dropped = 0
+    recv: asyncio.Future | None = None
+    try:
+        while True:
+            recv = asyncio.ensure_future(ws.receive())
+            await asyncio.wait({load, recv}, return_when=asyncio.FIRST_COMPLETED)
+            if recv.done():
+                message = recv.result()
+                recv = None
+                if message.get("type") == "websocket.disconnect":
+                    return False
+                dropped += 1
+                continue
+            recv.cancel()  # the load is done: the loop after ``ready`` reads the socket from here
+            recv = None
+            load.result()  # a failed load raises (as before)
+            return True
+    finally:
+        if recv is not None:
+            recv.cancel()
+        if not load.done():
+            load.cancel()  # this waiter only — the shared load is shielded (#2032)
+        if dropped:
+            logger.info("dropped %d /audio message(s) sent before 'ready' (protocol)", dropped)
+
+
 def create_app(
     settings: Settings,
     session: Session,
@@ -702,6 +761,10 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         yield
+        # #2053: a kept WAV whose /audio handler did not close it (cancelled at the graceful bound)
+        # is finalized first — header + rename, no waiting, so the drain bound below is unchanged.
+        if cockpit.live is not None:
+            cockpit.live.finalize_audio()
         # #988: a live call the interviewer never stopped still lands on disk at shutdown.
         # #2027: decode what is still in the live backlog first (bounded) — the loop ends right
         # after this, cancelling the worker and any ``live-finish`` task mid-drain.
@@ -755,6 +818,13 @@ def create_app(
         on_line=cockpit.add_live_line,
         vad=vad,
         clock_base=_prior_clock_base,
+        # #2053 (SI3, D18, D28): KEEP_AUDIO=1 keeps each role's raw stream in <bundle>/audio/,
+        # inside the bundle so purge removes it. Off (default) or unbound → nothing is written.
+        audio_dir=(
+            session_dir / KEPT_AUDIO_DIR
+            if settings.keep_audio and session_dir is not None
+            else None
+        ),
     )
     app.state.cockpit = cockpit
     app.state.host = settings.host  # loopback floor, refused elsewhere at settings load (D14)
@@ -785,8 +855,26 @@ def create_app(
             return gate
         return cockpit.snapshot()
 
+    def _refusal(request: Request, status: int, message: str) -> JSONResponse:
+        """``error`` = the machine form, as before; ``message`` = it in the page's interface
+        language (#2062, ``X-UI-Lang``)."""
+        lang = ui_i18n.ui_lang(request.headers.get(ui_i18n.HEADER))
+        return JSONResponse(
+            status_code=status,
+            content={"error": message, "message": ui_i18n.localize(message, lang)},
+        )
+
+    @app.get("/static/i18n.js")
+    async def i18n_runtime() -> Response:
+        # #2062: the pages' interface-language runtime + catalogues (no build step)
+        return Response(I18N_JS.read_bytes(), media_type=JS_TYPE)
+
+    @app.get("/static/i18n/catalogues.js")
+    async def i18n_catalogues() -> Response:
+        return Response(ui_i18n.catalogues_script(), media_type=JS_TYPE)
+
     @app.post("/question/{question_id}/state")
-    async def set_state(question_id: str, payload: dict[str, Any]) -> Any:
+    async def set_state(question_id: str, payload: dict[str, Any], request: Request) -> Any:
         gate = _consent_gate()
         if gate is not None:
             return gate
@@ -795,14 +883,16 @@ def create_app(
         try:
             q = cockpit.transition(question_id, target, float(at) if at is not None else None)
         except KeyError:
-            return JSONResponse(status_code=404, content={"error": f"no question {question_id!r}"})
+            return _refusal(request, 404, f"no question {question_id!r}")
         except IllegalTransition as e:
-            return JSONResponse(status_code=409, content={"error": str(e)})
+            return _refusal(request, 409, str(e))
         await cockpit.broadcast(cockpit.snapshot())
-        return {"question": question_view(q, session.languages.primary), "counts": session.counts()}
+        return {"question": question_view(q, session.languages), "counts": session.counts()}
 
     @app.post("/question/{question_id}/answer")
-    async def save_answer_route(question_id: str, payload: dict[str, Any] | None = None) -> Any:
+    async def save_answer_route(
+        question_id: str, request: Request, payload: dict[str, Any] | None = None
+    ) -> Any:
         """F4: pin the transcript span onto the question — asked-mark → ``up_to`` when the
         client picked a line, else auto-closed at the next question's asked-mark or now (#984)."""
         gate = _consent_gate()
@@ -812,7 +902,7 @@ def create_app(
         try:
             span = cockpit.save_answer(question_id, float(up_to) if up_to is not None else None)
         except KeyError:
-            return JSONResponse(status_code=404, content={"error": f"no question {question_id!r}"})
+            return _refusal(request, 404, f"no question {question_id!r}")
         await cockpit.broadcast(cockpit.snapshot())
         q = session.question(question_id)
         # NB: whether the bound was auto-closed (#984) or explicitly picked is visible in the
@@ -824,12 +914,12 @@ def create_app(
         # the snapshot broadcast. Surfacing it durably would mean persisting the flag on the
         # AnswerSpan (D15 schema) — disproportionate — so the unused field is dropped (#996).
         return {
-            "question": question_view(q, session.languages.primary),
+            "question": question_view(q, session.languages),
             "saved": answer_span_view(span),
         }
 
     @app.post("/question/{question_id}/notes")
-    async def set_notes_route(question_id: str, payload: dict[str, Any]) -> Any:
+    async def set_notes_route(question_id: str, payload: dict[str, Any], request: Request) -> Any:
         """F4: set the per-question notes field."""
         gate = _consent_gate()
         if gate is not None:
@@ -837,12 +927,12 @@ def create_app(
         try:
             q = cockpit.set_notes(question_id, str(payload.get("notes", "")))
         except KeyError:
-            return JSONResponse(status_code=404, content={"error": f"no question {question_id!r}"})
+            return _refusal(request, 404, f"no question {question_id!r}")
         await cockpit.broadcast(cockpit.snapshot())
-        return {"question": question_view(q, session.languages.primary)}
+        return {"question": question_view(q, session.languages)}
 
     @app.post("/proposals/{question_id}/confirm")
-    async def confirm_proposal_route(question_id: str) -> Any:
+    async def confirm_proposal_route(question_id: str, request: Request) -> Any:
         """D16: apply a shown proposal ONLY on this explicit click — mark the question asked."""
         gate = _consent_gate()
         if gate is not None:
@@ -850,14 +940,11 @@ def create_app(
         try:
             q = cockpit.confirm_proposal(question_id)
         except KeyError:
-            return JSONResponse(
-                status_code=404,
-                content={"error": f"no live proposal for {question_id!r}"},
-            )
+            return _refusal(request, 404, f"no live proposal for {question_id!r}")
         except IllegalTransition as e:
-            return JSONResponse(status_code=409, content={"error": str(e)})
+            return _refusal(request, 409, str(e))
         await cockpit.broadcast(cockpit.snapshot())
-        return {"question": question_view(q, session.languages.primary), "counts": session.counts()}
+        return {"question": question_view(q, session.languages), "counts": session.counts()}
 
     @app.post("/proposals/{question_id}/dismiss")
     async def dismiss_proposal_route(question_id: str) -> Any:
@@ -880,16 +967,16 @@ def create_app(
         return {"dismissed": sorted(cockpit.dismissed_pack)}
 
     @app.post("/replay")
-    async def replay(delay: float = 0.0) -> Any:
+    async def replay(request: Request, delay: float = 0.0) -> Any:
         gate = _consent_gate()
         if gate is not None:
             return gate
         if not cockpit.replay_events:
-            return JSONResponse(status_code=404, content={"error": "no replay prepared"})
+            return _refusal(request, 404, "no replay prepared")
         if cockpit.replay_running:
-            return JSONResponse(status_code=409, content={"error": "a replay is already running"})
+            return _refusal(request, 409, "a replay is already running")
         cockpit.replay_running = True  # before the task starts: a second click is refused
-        asyncio.create_task(run_replay(cockpit, delay))
+        cockpit.replay_task = asyncio.create_task(run_replay(cockpit, delay), name="replay")
         return JSONResponse(status_code=202, content={"events": len(cockpit.replay_events)})
 
     @app.websocket("/events")
@@ -964,13 +1051,14 @@ def create_app(
             await ws.close(code=1003)
             return
         try:
-            await live.ensure_provider()  # may load a model — off the loop, before audio flows
+            # may load a model — off the loop, before audio flows; #2050: the socket is read
+            # meanwhile, so a close (the client's, or uvicorn's 1012 at shutdown) ends it now
+            ready = await _provider_or_close(ws, live)
         except asyncio.CancelledError:
-            # #2034: the one place a handler outlives uvicorn's graceful bound (#2029) — it is
-            # cancelled here by design. Re-raising would end the same way, but uvicorn's run_asgi
-            # logs ANY exception from the app ("Exception in ASGI application" + traceback), so
-            # the expected cancel is one WARNING and the handler ends: nothing awaits this task
-            # after the cancel, and no stream is open, so there is nothing to flush or persist.
+            # #2034: a cancel while parked (a backstop now: #2050 ends on the close first).
+            # Re-raising would end the same way, but uvicorn's run_asgi logs ANY exception from
+            # the app ("Exception in ASGI application" + traceback), so it is one WARNING and the
+            # handler ends: no stream is open, so there is nothing to flush or persist.
             logger.warning(
                 "shutdown: /audio handler for role %r cancelled while waiting for the STT "
                 "provider load — no stream was open, no audio was consumed",
@@ -979,6 +1067,13 @@ def create_app(
             task = asyncio.current_task()
             if task is not None:
                 task.uncancel()  # the cancel is handled: the task ends now, by returning
+            return
+        if not ready:
+            logger.warning(
+                "/audio for role %r closed while waiting for the STT provider load — no stream "
+                "was opened, no audio was consumed (the load goes on for the next socket)",
+                role_name,
+            )
             return
         stream = live.open_stream(role_name)
         await ws.send_json(
@@ -998,7 +1093,10 @@ def create_app(
                     break
                 data = message.get("bytes")
                 if data is not None:
+                    stopped = len(live.kept_stopped)
                     await live.feed(role_name, data)
+                    if len(live.kept_stopped) != stopped:  # #2068: a kept WAV just failed
+                        await cockpit.broadcast(cockpit.snapshot())
                     continue
                 text = message.get("text")
                 if text:

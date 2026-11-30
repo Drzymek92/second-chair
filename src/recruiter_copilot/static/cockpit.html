@@ -5,10 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- D27: public name Second Chair. The prefs storage KEY below keeps the old name on purpose
      (renaming it would drop every user's saved display prefs, D14). -->
-<title>Second Chair cockpit</title>
+<title data-i18n="cockpit.doc_title">Second Chair cockpit</title>
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
 <script>
 // #2022 display prefs (font, theme, text size, column split): UI only, this browser only — never
 // session data. Applied here in <head>, before first paint, so a pinned theme never flashes.
+// #2062 (D14 note 11-25): + the interface language (en | pl; absent = the browser's language).
 // Browser storage may be blocked (private window, site policy): every access is guarded and the
 // page then runs on the defaults, with changes lasting until the next reload.
 "use strict";
@@ -18,8 +21,10 @@ window.cockpitPrefs = (function () {
     font: ["sans", "serif", "mono"],
     theme: ["system", "light", "dark", "contrast"],
     size: ["s", "m", "l", "xl"],
+    order: ["newest", "oldest"],             // #2060 transcript order
+    lang: window.scI18n.LANGS,               // #2062 interface language
   };
-  const DEFAULTS = { font: "sans", theme: "system", size: "m", split: 52.4 };  // 52.4 = old 1.1fr/1fr
+  const DEFAULTS = { font: "sans", theme: "system", size: "m", order: "newest", split: 52.4 };  // 52.4 = old 1.1fr/1fr
   const SPLIT_MIN = 25, SPLIT_MAX = 75;
   let storageOk = true;
   function clampSplit(v) {
@@ -56,9 +61,19 @@ window.cockpitPrefs = (function () {
     root.setAttribute("data-font", p.font);
     root.setAttribute("data-theme", p.theme);
     root.setAttribute("data-size", p.size);
+    root.setAttribute("data-order", p.order);
     root.style.setProperty("--split", String(p.split));
+    window.scI18n.setLang(p.lang);           // also sets <html lang>
   }
   let state = load();
+  // #2062: a cockpit opened from the workspace runs on another port (another origin, another
+  // storage), so the workspace hands its interface language over in the URL (#lang=pl); it is
+  // then kept here like a choice made in Settings.
+  const handed = /(?:^#|&)lang=([a-z]{2})\b/.exec(window.location.hash || "");
+  if (handed && CHOICES.lang.includes(handed[1]) && handed[1] !== state.lang) {
+    state = clean(Object.assign({}, state, { lang: handed[1] }));
+    save(state);
+  }
   apply(state);
   return {
     CHOICES, DEFAULTS, SPLIT_MIN, SPLIT_MAX, clampSplit,
@@ -195,22 +210,51 @@ window.cockpitPrefs = (function () {
   #split:hover .grip, #split:focus-visible .grip, #split.dragging .grip { background: var(--accent); }
   body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none; }
   @media (prefers-reduced-motion: reduce) { #split::after, button { transition: none; } }
+  /* #2060 during the interview the page itself never scrolls (wide screens): the cockpit fills the
+     viewport and the question bank, the suggestions and the transcript each scroll on their own. */
+  #app[hidden] { display: none; }
+  /* position: relative keeps the absolutely positioned .visually-hidden text inside its scroll
+     container — otherwise it escapes the clip and makes the PAGE scroll */
+  .scroller { position: relative; overflow-y: auto; overscroll-behavior: contain; }
+  @media (min-width: 801px) {
+    #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+    #app > header { flex: none; }
+    main { flex: 1 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+    #bank-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+    #bank-panel > * { flex: none; }        /* suggestions keep their (capped) height … */
+    #bank-panel > #bank-scroll { flex: 1 1 auto; min-height: 0; }   /* … the bank takes the rest */
+    #side-panel {
+      display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    #live-panel { flex: none; }
+    #transcript-panel { flex: 1 0 14rem; min-height: 14rem; display: flex; flex-direction: column; }
+    .tx-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+    #transcript { flex: 1 1 auto; min-height: 0; }
+  }
   @media (max-width: 800px) {
     main { grid-template-columns: 1fr; row-gap: 16px; padding: 12px; }
     #split { display: none; }
     header { padding: 10px 12px; }
     #questions .q textarea { font-size: 1rem; }   /* ≥16px: iOS does not zoom on focus */
+    #bank-scroll { max-height: 75vh; }
+    #transcript { height: min(60vh, 32rem); }
   }
   section {
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
     box-shadow: var(--shadow);
   }
-  section > h2 {
+  section > h2, .bank-head > h2 {
     font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
     margin: 0 0 10px; font-weight: 650;
   }
   section > h2 .sub { text-transform: none; letter-spacing: 0; font-weight: 400; font-size: var(--fs-xs); }
-  #tracker-h { padding-top: 12px; border-top: 1px solid var(--line); }
+  /* #2060 the bank's own header stays put while its questions scroll under it */
+  .bank-head {
+    position: sticky; top: 0; z-index: 1; background: var(--panel);
+    padding: 12px 0 2px; border-top: 1px solid var(--line);
+  }
+  #proposals, #pack-answers { max-height: 30vh; }
   .counts { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; padding: 0; list-style: none; }
   .counts li {
     display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs);
@@ -241,6 +285,17 @@ window.cockpitPrefs = (function () {
   .q[data-state="answered"] .state-badge { color: var(--answered); }
   .q[data-state="skipped"] .state-badge { color: var(--skipped); }
   .q .text { margin: 4px 0 3px; overflow-wrap: anywhere; }
+  /* #2059 the wording in the language the question is asked in comes first, tagged; the other
+     wording is one click / keypress away (a real button, not hover) */
+  .q .wording { display: flex; gap: 8px; align-items: baseline; margin: 4px 0 3px; }
+  .q .wording .text { flex: 1 1 auto; min-width: 0; margin: 0; }
+  .lang-tag {
+    flex: none; font-size: var(--fs-2xs); font-weight: 650; letter-spacing: .06em;
+    padding: 0 6px; border-radius: 4px; border: 1px solid var(--line-strong);
+    background: var(--chip-bg); color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .lang-tag.ask { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
+  .q .lang-toggle { flex: none; min-height: 24px; padding: 1px 8px; font-size: var(--fs-xs); }
   .q .meta { color: var(--muted); font-size: var(--fs-xs); margin: 0 0 8px; overflow-wrap: anywhere; }
   .q .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .q .answers { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -258,7 +313,7 @@ window.cockpitPrefs = (function () {
   .q .saved-flag { font-size: var(--fs-2xs); color: var(--answered); margin-left: 4px; }
   /* proposals (D16 — shown, applied only on a click) */
   #proposals { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-  #proposals:empty::after { content: "No pending suggestions."; color: var(--muted); font-style: italic; font-size: var(--fs-sm); }
+  #proposals:empty::after { content: attr(data-empty); color: var(--muted); font-style: italic; font-size: var(--fs-sm); }
   .proposal { border: 1px solid var(--asked); border-radius: 8px; padding: 9px 11px; background: var(--warn-bg); }
   .proposal .p-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
   .proposal .p-qid { font-variant: small-caps; font-size: var(--fs-xs); letter-spacing: .03em; }
@@ -270,7 +325,7 @@ window.cockpitPrefs = (function () {
   #pack-h { padding-top: 12px; border-top: 1px solid var(--line); }
   #pack-answers { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
   #pack-answers[hidden], #pack-h[hidden] { display: none; }
-  #pack-answers:empty::after { content: "No candidate questions yet."; color: var(--muted); font-style: italic; font-size: var(--fs-sm); }
+  #pack-answers:empty::after { content: attr(data-empty); color: var(--muted); font-style: italic; font-size: var(--fs-sm); }
   .pack-item { border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 11px; background: var(--accent-soft); }
   .pack-item.none { border-left: 3px dashed var(--muted); background: var(--chip-bg); }
   .pack-item .pk-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
@@ -292,10 +347,22 @@ window.cockpitPrefs = (function () {
   button.primary:hover:not(:disabled) { background: var(--accent-strong); border-color: var(--accent-strong); }
   @media (pointer: coarse) { button, .seg label { min-height: 44px; } }
   :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  /* #2060 newest line on top by default (Settings → Transcript order); the list is its own scroll
+     container and never moves under a reader who scrolled away (the script anchors it, so the
+     browser's own scroll anchoring is off) — a "new lines" button brings them back */
+  .tx-wrap { position: relative; }
   #transcript {
-    max-height: 62vh; overflow-y: auto; overscroll-behavior: contain; display: flex;
-    flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none;
+    overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; display: flex;
+    flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; order: 1;
   }
+  /* In the flow, not floating: when shown it takes its own row above the list (below it in
+     oldest-first order), so it never covers a transcript line (11-25 review). */
+  #new-lines {
+    order: 0; align-self: center; margin: 0 0 6px; white-space: nowrap; flex: 0 0 auto;
+  }
+  :root[data-order="oldest"] #new-lines { order: 2; margin: 6px 0 0; }
+  #new-lines[hidden] { display: none; }
+  .line.provisional .body { color: var(--muted); font-style: italic; }
   .line {
     padding: 6px 10px; border-radius: 6px; background: var(--chip-bg);
     border-left: 2px solid transparent; overflow-wrap: anywhere;
@@ -391,6 +458,7 @@ window.cockpitPrefs = (function () {
   /* #995: after Live Stop persists transcript.json, the copyable analyse command for the session */
   #live-saved { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
   #live-saved[hidden] { display: none; }
+  #live-keep-audio[hidden] { display: none; }
   #live-saved .note strong { color: var(--answered); }
   .analyse-cmd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
   .analyse-cmd code {
@@ -408,14 +476,14 @@ window.cockpitPrefs = (function () {
 </style>
 </head>
 <body>
-<a class="visually-hidden" href="#transcript-panel">Skip to transcript</a>
+<a class="visually-hidden" href="#transcript-panel" data-i18n="cockpit.skip">Skip to transcript</a>
 
 <div id="gate" hidden role="alertdialog" aria-labelledby="gate-h" aria-describedby="gate-d">
-  <h2 id="gate-h">Consent required</h2>
-  <p id="gate-d">This session cannot be opened until the candidate's recording consent is recorded
+  <h2 id="gate-h" data-i18n="gate.h">Consent required</h2>
+  <p id="gate-d" data-i18n="gate.d">This session cannot be opened until the candidate's recording consent is recorded
     in the session bundle (D18). Recording and analysis stay blocked until then.</p>
   <div class="disc" id="gate-disclosure" aria-live="polite"></div>
-  <p class="sub">Record consent in <code>session.json</code> (or the intake form) and reload.</p>
+  <p class="sub" data-i18n-rich="gate.how">Record consent in <code>session.json</code> (or the intake form) and reload.</p>
 </div>
 
 <div id="app" hidden>
@@ -424,81 +492,100 @@ window.cockpitPrefs = (function () {
     <h1 id="job-title">&hellip;</h1>
     <span class="sub" id="candidate"></span>
     <div class="toolbar">
-      <span class="live" id="live" aria-live="polite">connecting&hellip;</span>
-      <button id="replay-btn" type="button">Replay demo</button>
+      <span class="live" id="live" aria-live="polite" data-tk="cockpit.connecting">connecting&hellip;</span>
+      <button id="replay-btn" type="button" data-i18n="cockpit.replay">Replay demo</button>
       <button id="settings-btn" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="settings"><svg
           viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" focusable="false"><g fill="none"
           stroke="currentColor"><circle cx="10" cy="10" r="7.2" stroke-width="2.6" stroke-dasharray="2.83 2.83"/><circle
-          cx="10" cy="10" r="4.45" stroke-width="3.7"/></g></svg>Settings</button>
+          cx="10" cy="10" r="4.45" stroke-width="3.7"/></g></svg><span data-i18n="cockpit.settings">Settings</span></button>
     </div>
     <p class="disclosure" id="disclosure" aria-live="polite"></p>
   </header>
 
   <main>
     <section id="bank-panel" aria-labelledby="tracker-h">
-      <h2 id="proposals-h">Suggestions <span class="sub">(matcher proposes; you confirm)</span></h2>
-      <ul id="proposals" aria-labelledby="proposals-h" aria-live="polite"></ul>
-      <h2 id="pack-h" hidden>Candidate asked <span class="sub">(your info pack, verbatim; D26)</span></h2>
-      <ul id="pack-answers" aria-labelledby="pack-h" aria-live="polite" hidden></ul>
-      <h2 id="tracker-h">Question bank</h2>
-      <ul class="counts" id="counts" aria-label="Question state counts"></ul>
-      <ol class="questions" id="questions"></ol>
+      <h2 id="proposals-h"><span data-i18n="proposals.h">Suggestions</span> <span class="sub" data-i18n="proposals.sub">(matcher proposes; you confirm)</span></h2>
+      <ul id="proposals" class="scroller" aria-labelledby="proposals-h" aria-live="polite"
+          data-i18n-attr="data-empty=proposals.empty" data-empty="No pending suggestions."></ul>
+      <h2 id="pack-h" hidden><span data-i18n="pack.h">Candidate asked</span> <span class="sub" data-i18n="pack.sub">(your info pack, verbatim; D26)</span></h2>
+      <ul id="pack-answers" aria-labelledby="pack-h" aria-live="polite" hidden class="scroller"
+          data-i18n-attr="data-empty=pack.empty" data-empty="No candidate questions yet."></ul>
+      <!-- #2060: the bank scrolls on its own under a sticky header; the page does not move -->
+      <div id="bank-scroll" class="scroller">
+        <div class="bank-head">
+          <h2 id="tracker-h" data-i18n="tracker.h">Question bank</h2>
+          <ul class="counts" id="counts" data-i18n-attr="aria-label=tracker.counts" aria-label="Question state counts"></ul>
+        </div>
+        <ol class="questions" id="questions"></ol>
+      </div>
     </section>
 
     <div id="split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="bank-panel"
+         data-i18n-attr="aria-label=split.label;title=split.title"
          aria-label="Resize the question bank and transcript columns" aria-valuemin="25"
          aria-valuemax="75" aria-valuenow="52" title="Drag to resize · double-click to reset"><span
          class="grip" aria-hidden="true"></span></div>
 
     <div id="side-panel">
       <section id="live-panel" aria-labelledby="live-h">
-        <h2 id="live-h">Live capture <span class="sub">(mic + call tab &rarr; this machine only)</span></h2>
+        <h2 id="live-h"><span data-i18n="live.h">Live capture</span> <span class="sub" data-i18n="live.sub">(mic + call tab → this machine only)</span></h2>
         <div class="live-controls">
-          <button id="live-start" type="button" class="primary">Start live capture</button>
-          <button id="live-stop" type="button" disabled>Stop</button>
-          <span class="status" id="live-status" role="status" aria-live="polite">idle</span>
+          <button id="live-start" type="button" class="primary" data-i18n="live.start">Start live capture</button>
+          <button id="live-stop" type="button" disabled data-i18n="live.stop">Stop</button>
+          <span class="status" id="live-status" role="status" aria-live="polite" data-tk="live.idle">idle</span>
         </div>
-        <ul class="roles" aria-label="Capture roles">
+        <ul class="roles" data-i18n-attr="aria-label=live.roles" aria-label="Capture roles">
           <li class="role interviewer" id="role-interviewer" data-state="off">
             <span class="dot" aria-hidden="true"></span>
-            <span class="who">interviewer</span><span class="src">your microphone</span>
-            <span class="role-meta" id="role-interviewer-meta">off</span>
+            <span class="who" data-i18n="speaker.interviewer">interviewer</span><span class="src" data-i18n="live.src_mic">your microphone</span>
+            <span class="role-meta" id="role-interviewer-meta" data-tk="live.off">off</span>
           </li>
           <li class="role candidate" id="role-candidate" data-state="off">
             <span class="dot" aria-hidden="true"></span>
-            <span class="who">candidate</span><span class="src">the call tab's audio</span>
-            <span class="role-meta" id="role-candidate-meta">off</span>
+            <span class="who" data-i18n="speaker.candidate">candidate</span><span class="src" data-i18n="live.src_tab">the call tab's audio</span>
+            <span class="role-meta" id="role-candidate-meta" data-tk="live.off">off</span>
           </li>
         </ul>
-        <p class="note"><strong>Wear headphones.</strong> Speakers are told apart by source &mdash; the
+        <p class="note" data-i18n-rich="live.headphones"><strong>Wear headphones.</strong> Speakers are told apart by source &mdash; the
           mic is you, the shared tab is the candidate. On loudspeakers the mic hears the candidate too
           and the speaker tags degrade.</p>
-        <p class="note sub" id="live-support">Chrome or Edge on a desktop: when asked, share the
+        <!-- #2053 (SI1/SI3): shown only while the server keeps the raw audio (KEEP_AUDIO=1) -->
+        <p class="note" id="live-keep-audio" hidden data-i18n="live.keep_audio">Audio is being kept in this interview's folder
+          (KEEP_AUDIO).</p>
+        <!-- #2068: replaces the line above once a role's WAV could not be written -->
+        <p class="note" id="live-keep-audio-stopped" role="status" hidden></p>
+        <p class="note sub" id="live-support" data-i18n-rich="live.support">Chrome or Edge on a desktop: when asked, share the
           <em>call tab</em> and tick <em>&ldquo;Share tab audio&rdquo;</em>. Firefox and Safari cannot
           share tab audio (see README &rarr; Browser support). A recording uploaded afterwards
           (<code>second-chair analyse --audio</code>) always works. Stop saves the live
           transcript into the session folder, so <code>second-chair analyse &lt;session&gt;</code>
           runs on it afterwards.</p>
         <div id="live-saved" hidden>
-          <p class="note"><strong>Transcript saved.</strong>
+          <p class="note"><strong data-i18n="live.saved">Transcript saved.</strong>
             <span id="live-saved-path"></span></p>
-          <p class="note sub">Run the post-call analysis on this session (loopback, local):</p>
+          <p class="note sub" data-i18n="live.run_analysis">Run the post-call analysis on this session (loopback, local):</p>
           <div class="analyse-cmd">
             <code id="analyse-cmd" tabindex="0"></code>
-            <button id="analyse-copy" type="button">Copy</button>
+            <button id="analyse-copy" type="button" data-i18n="live.copy">Copy</button>
           </div>
         </div>
       </section>
 
       <section id="transcript-panel" aria-labelledby="transcript-h">
-        <h2 id="transcript-h">Transcript</h2>
+        <h2 id="transcript-h" data-i18n="transcript.h">Transcript</h2>
         <div class="pick-bar" id="pick-bar" hidden>
           <span id="pick-status" role="status" aria-live="polite"></span>
-          <button id="pick-cancel" type="button">Cancel</button>
+          <button id="pick-cancel" type="button" data-i18n="dialog.cancel">Cancel</button>
         </div>
-        <ul id="transcript" aria-live="polite" aria-relevant="additions">
-          <li class="empty">No transcript yet. Start live capture, or run the replay demo.</li>
-        </ul>
+        <!-- #2060: newest-first by default. Lines are keyed and patched in place, so a screen
+             reader hears each new FINAL line once, from #transcript-announce (not the list). -->
+        <div class="tx-wrap">
+          <button id="new-lines" type="button" class="primary" hidden></button>
+          <ul id="transcript" class="scroller" tabindex="0" aria-labelledby="transcript-h">
+            <li class="empty" data-i18n="transcript.empty">No transcript yet. Start live capture, or run the replay demo.</li>
+          </ul>
+        </div>
+        <p class="visually-hidden" id="transcript-announce" aria-live="polite"></p>
       </section>
     </div>
   </main>
@@ -506,41 +593,55 @@ window.cockpitPrefs = (function () {
 
 <dialog id="settings" aria-labelledby="settings-h">
   <form method="dialog" id="settings-form">
-    <h2 id="settings-h">Display settings</h2>
+    <h2 id="settings-h" data-i18n="settings.h">Display settings</h2>
     <div class="dlg-body">
       <fieldset class="pref">
-        <legend>Font</legend>
+        <legend data-i18n="display.language">Language</legend>
         <div class="seg">
-          <label class="ff-sans"><input type="radio" name="font" value="sans">Sans</label>
-          <label class="ff-serif"><input type="radio" name="font" value="serif">Serif</label>
-          <label class="ff-mono"><input type="radio" name="font" value="mono">Mono</label>
+          <label><input type="radio" name="lang" value="en"><span lang="en" data-i18n="ui_lang.en">English</span></label>
+          <label><input type="radio" name="lang" value="pl"><span lang="pl" data-i18n="ui_lang.pl">Polski</span></label>
         </div>
       </fieldset>
       <fieldset class="pref">
-        <legend>Theme</legend>
+        <legend data-i18n="display.font">Font</legend>
         <div class="seg">
-          <label><input type="radio" name="theme" value="system"><span class="sw sw-system" aria-hidden="true"></span>System</label>
-          <label><input type="radio" name="theme" value="light"><span class="sw sw-light" aria-hidden="true"></span>Light</label>
-          <label><input type="radio" name="theme" value="dark"><span class="sw sw-dark" aria-hidden="true"></span>Dark</label>
-          <label><input type="radio" name="theme" value="contrast"><span class="sw sw-contrast" aria-hidden="true"></span>High contrast</label>
+          <label class="ff-sans"><input type="radio" name="font" value="sans"><span data-i18n="display.font.sans">Sans</span></label>
+          <label class="ff-serif"><input type="radio" name="font" value="serif"><span data-i18n="display.font.serif">Serif</span></label>
+          <label class="ff-mono"><input type="radio" name="font" value="mono"><span data-i18n="display.font.mono">Mono</span></label>
         </div>
       </fieldset>
       <fieldset class="pref">
-        <legend>Text size</legend>
+        <legend data-i18n="display.theme">Theme</legend>
         <div class="seg">
-          <label><input type="radio" name="size" value="s">Small</label>
-          <label><input type="radio" name="size" value="m">Default</label>
-          <label><input type="radio" name="size" value="l">Large</label>
-          <label><input type="radio" name="size" value="xl">Larger</label>
+          <label><input type="radio" name="theme" value="system"><span class="sw sw-system" aria-hidden="true"></span><span data-i18n="display.theme.system">System</span></label>
+          <label><input type="radio" name="theme" value="light"><span class="sw sw-light" aria-hidden="true"></span><span data-i18n="display.theme.light">Light</span></label>
+          <label><input type="radio" name="theme" value="dark"><span class="sw sw-dark" aria-hidden="true"></span><span data-i18n="display.theme.dark">Dark</span></label>
+          <label><input type="radio" name="theme" value="contrast"><span class="sw sw-contrast" aria-hidden="true"></span><span data-i18n="display.theme.contrast">High contrast</span></label>
         </div>
       </fieldset>
-      <p class="dlg-note">Columns: drag the divider between them, or focus it and use the left and
+      <fieldset class="pref">
+        <legend data-i18n="settings.size">Text size</legend>
+        <div class="seg">
+          <label><input type="radio" name="size" value="s"><span data-i18n="settings.size.s">Small</span></label>
+          <label><input type="radio" name="size" value="m"><span data-i18n="settings.size.m">Default</span></label>
+          <label><input type="radio" name="size" value="l"><span data-i18n="settings.size.l">Large</span></label>
+          <label><input type="radio" name="size" value="xl"><span data-i18n="settings.size.xl">Larger</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="pref">
+        <legend data-i18n="settings.order">Transcript order</legend>
+        <div class="seg">
+          <label><input type="radio" name="order" value="newest"><span data-i18n="settings.order.newest">Newest first</span></label>
+          <label><input type="radio" name="order" value="oldest"><span data-i18n="settings.order.oldest">Oldest first</span></label>
+        </div>
+      </fieldset>
+      <p class="dlg-note" data-i18n="settings.columns">Columns: drag the divider between them, or focus it and use the left and
         right arrow keys (Shift for bigger steps), Home or End; Enter or a double-click resets.</p>
       <p class="dlg-note" id="settings-storage"></p>
     </div>
     <div class="dlg-foot">
-      <button type="button" id="settings-reset">Reset to defaults</button>
-      <button type="submit" class="primary">Done</button>
+      <button type="button" id="settings-reset" data-i18n="settings.reset">Reset to defaults</button>
+      <button type="submit" class="primary" data-i18n="settings.done">Done</button>
     </div>
   </form>
 </dialog>
@@ -548,8 +649,23 @@ window.cockpitPrefs = (function () {
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const t = window.scI18n.t;
+const setText = window.scI18n.setText;
+window.scI18n.apply();
 const STATES = ["pending", "asked", "answered", "skipped"];
 let PRIMARY = "en";
+let lastState = null;                       // #2062: re-rendered as-is on a language switch
+
+// script-set text with no single key (composed per broadcast): drop any kept key first
+function plainText(el, s) {
+  delete el.dataset.tk;
+  delete el.dataset.tv;
+  el.textContent = s;
+}
+function speakerLabel(s) {
+  const who = s || "unknown";
+  return window.scI18n.has("speaker." + who) ? t("speaker." + who) : who;
+}
 
 function fmtStamp(t) {
   t = Math.max(0, Math.floor(t || 0));
@@ -559,25 +675,26 @@ function fmtStamp(t) {
 function renderDisclosure(d, into) {
   if (!d) return;
   const egress = d.data_left_machine
-    ? '<span class="egress out">data leaves this machine</span>'
-    : '<span class="egress">stays on this machine</span>';
+    ? '<span class="egress out">' + escapeHtml(t("cockpit.egress_out")) + '</span>'
+    : '<span class="egress">' + escapeHtml(t("cockpit.egress_in")) + '</span>';
   const stt = escapeHtml(d.stt_provider) + (d.stt_model ? ' (' + escapeHtml(d.stt_model) + ')' : '');
   const chat = escapeHtml(d.chat_provider) + (d.chat_model ? ' (' + escapeHtml(d.chat_model) + ')' : '');
   into.innerHTML =
-    'Profile <strong>' + escapeHtml(d.profile) + '</strong> &middot; transcription ' + stt +
-    ' &middot; analysis ' + chat + egress;
+    escapeHtml(t("cockpit.disc_profile")) + ' <strong>' + escapeHtml(d.profile) + '</strong> &middot; ' +
+    escapeHtml(t("cockpit.disc_stt")) + ' ' + stt +
+    ' &middot; ' + escapeHtml(t("cockpit.disc_chat")) + ' ' + chat + egress;
 }
 
 function renderCounts(counts) {
   $("counts").innerHTML = STATES.map((s) =>
-    '<li class="' + s + '">' + (counts[s] || 0) + ' ' + s + '</li>').join("");
+    '<li class="' + s + '">' + (counts[s] || 0) + ' ' + escapeHtml(t("state." + s)) + '</li>').join("");
 }
 
 function stateButtons(q) {
   return STATES.filter((s) => s !== q.state).map((s) => {
     const on = q.allowed.includes(s);
     return '<button type="button" data-qid="' + escapeHtml(q.id) + '" data-to="' + s + '"' +
-      (on ? '' : ' disabled') + '>mark ' + s + '</button>';
+      (on ? '' : ' disabled') + '>' + escapeHtml(t("mark." + s)) + '</button>';
   }).join("");
 }
 
@@ -585,9 +702,9 @@ function answerSpans(q) {
   if (!q.answer_spans || !q.answer_spans.length) return '';
   const items = q.answer_spans.map((s) =>
     '<li><div class="span-meta">' + fmtStamp(s.t_start) + '&ndash;' + fmtStamp(s.t_end) +
-    (s.saved_at ? ' &middot; saved ' + escapeHtml(s.saved_at) : '') + '</div>' +
+    (s.saved_at ? ' &middot; ' + escapeHtml(t("cockpit.saved_at", { at: s.saved_at })) : '') + '</div>' +
     '<div class="span-text">' + escapeHtml(s.text) + '</div></li>').join("");
-  return '<ul class="answers" aria-label="Saved answers for ' + escapeHtml(q.id) + '">' + items + '</ul>';
+  return '<ul class="answers" aria-label="' + escapeHtml(t("cockpit.answers_for", { id: q.id })) + '">' + items + '</ul>';
 }
 
 function saveAnswerControl(q) {
@@ -595,49 +712,94 @@ function saveAnswerControl(q) {
   const canSave = q.asked_at != null;
   if (!canSave) return '';
   const n = q.answers || 0;
-  const flag = n ? '<span class="saved-flag">' + n + ' saved</span>' : '';
+  const flag = n ? '<span class="saved-flag">' + escapeHtml(t("cockpit.n_saved", { n: n })) + '</span>' : '';
   // Save answer: asked-mark → the next question's asked-mark, or now (server decides, #984).
   // Save up to…: the interviewer picks the last line of the answer in the transcript.
   return '<button type="button" class="primary" data-action="save-answer" data-qid="' + escapeHtml(q.id) +
-    '">Save answer</button>' +
+    '">' + escapeHtml(t("cockpit.save_answer")) + '</button>' +
     '<button type="button" data-action="pick-up-to" data-qid="' + escapeHtml(q.id) + '" data-asked-at="' +
-    q.asked_at + '">Save up to&hellip;</button>' + flag;
+    q.asked_at + '">' + escapeHtml(t("cockpit.save_up_to")) + '</button>' + flag;
 }
 
 function notesControl(q) {
-  return '<div class="notes-wrap"><label for="notes-' + escapeHtml(q.id) + '">Notes</label>' +
+  return '<div class="notes-wrap"><label for="notes-' + escapeHtml(q.id) + '">' + escapeHtml(t("cockpit.notes")) + '</label>' +
     '<textarea id="notes-' + escapeHtml(q.id) + '" data-notes-qid="' + escapeHtml(q.id) + '" rows="2" ' +
-    'placeholder="Interviewer notes…">' + escapeHtml(q.notes || '') + '</textarea></div>';
+    'placeholder="' + escapeHtml(t("cockpit.notes_ph")) + '">' + escapeHtml(q.notes || '') + '</textarea></div>';
+}
+
+// #2059 (D15 note 11-25): each question shows the wording in the language it is ASKED in first
+// (q.wordings[0], tagged), and the other wording is one click or keypress away: a real toggle
+// button. The choice is kept per question across broadcasts (UI state only, never stored).
+const otherWordingShown = new Set();
+let lastQuestions = [];
+
+function wordingHtml(q) {
+  const ws = (q.wordings && q.wordings.length) ? q.wordings : [{ lang: q.ask_language || PRIMARY, text: q.text }];
+  const other = ws.length > 1 && otherWordingShown.has(q.id);
+  const cur = other ? ws[1] : ws[0];
+  const code = String(cur.lang || "").toUpperCase();
+  const tagHtml = other
+    ? '<span class="lang-tag"><span class="visually-hidden">' + escapeHtml(t("cockpit.other_wording")) + ' </span>' + escapeHtml(code) + '</span>'
+    : '<span class="lang-tag ask" title="' + escapeHtml(t("cockpit.ask_title")) + '"><span class="visually-hidden">' +
+      escapeHtml(t("cockpit.ask_in")) + ' </span>' + escapeHtml(code) + '</span>';
+  const toggleHtml = ws.length > 1
+    ? '<button type="button" class="lang-toggle" data-action="toggle-wording" data-qid="' + escapeHtml(q.id) + '">' +
+      escapeHtml(other ? t("cockpit.back_to", { code: String(ws[0].lang).toUpperCase() })
+        : t("cockpit.show_lang", { code: String(ws[1].lang).toUpperCase() })) + '</button>'
+    : '';
+  return '<div class="wording">' + tagHtml + '<p class="text" lang="' + escapeHtml(cur.lang) + '">' +
+    escapeHtml(cur.text) + '</p>' + toggleHtml + '</div>';
 }
 
 function renderQuestions(questions) {
-  $("questions").innerHTML = questions.map((q) => {
-    const lang = q.assesses_language ? ' &middot; language check' : '';
+  lastQuestions = questions || [];
+  const box = $("bank-scroll");
+  const top = box.scrollTop;               // a re-render never moves the bank (#2060)
+  $("questions").innerHTML = lastQuestions.map((q) => {
+    const lang = q.assesses_language ? ' &middot; ' + escapeHtml(t("cockpit.language_check")) : '';
     const reqs = q.requirement_ids.length ? ' &middot; ' + escapeHtml(q.requirement_ids.join(", ")) : '';
     return '<li class="q" data-state="' + q.state + '">' +
       '<div class="top"><span class="qid">' + escapeHtml(q.id) + '</span>' +
-      '<span class="state-badge">' + q.state + '</span></div>' +
-      '<p class="text">' + escapeHtml(q.text) + '</p>' +
+      '<span class="state-badge">' + escapeHtml(t("state." + q.state)) + '</span></div>' +
+      wordingHtml(q) +
       '<p class="meta">' + escapeHtml(q.intent) + reqs + lang + '</p>' +
       '<div class="actions">' + stateButtons(q) + saveAnswerControl(q) + '</div>' +
       answerSpans(q) + notesControl(q) + '</li>';
   }).join("");
+  box.scrollTop = top;
+}
+
+// Keep a focused control of the bank in view inside its own scroll container (below the sticky
+// header) without scrolling the page — focus({preventScroll}) + this, never scrollIntoView first.
+function keepInView(el) {
+  const box = $("bank-scroll");
+  if (!el || !box.contains(el)) return;
+  const head = box.querySelector(".bank-head");
+  const c = box.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const topEdge = c.top + (head ? head.offsetHeight : 0) + 4;
+  if (r.top < topEdge) box.scrollTop -= topEdge - r.top;
+  else if (r.bottom > c.bottom - 4) box.scrollTop += r.bottom - c.bottom + 4;
+  const after = el.getBoundingClientRect();
+  if (after.top < 0 || after.bottom > window.innerHeight) el.scrollIntoView({ block: "nearest" });
 }
 
 function renderProposals(proposals) {
   const el = $("proposals");
+  const top = el.scrollTop;                // its own scroll container (#2060): keep the place
   el.innerHTML = (proposals || []).map((p) => {
     const conf = Math.min(100, Math.round((p.confidence || 0) * 100));
     return '<li class="proposal">' +
-      '<div class="p-top"><span class="p-qid">you may have just asked ' + escapeHtml(p.question_id) +
+      '<div class="p-top"><span class="p-qid">' + escapeHtml(t("proposal.maybe", { id: p.question_id })) +
       '</span><span class="p-conf">' + conf + '% &middot; ' + escapeHtml(p.route) + '</span></div>' +
       '<p class="p-evidence">' + escapeHtml(p.evidence) + '</p>' +
       '<div class="p-actions">' +
       '<button type="button" class="primary" data-action="confirm-proposal" data-qid="' +
-      escapeHtml(p.question_id) + '">Confirm &mdash; mark asked</button>' +
+      escapeHtml(p.question_id) + '">' + escapeHtml(t("proposal.confirm")) + '</button>' +
       '<button type="button" data-action="dismiss-proposal" data-qid="' + escapeHtml(p.question_id) +
-      '">Dismiss</button></div></li>';
+      '">' + escapeHtml(t("proposal.dismiss")) + '</button></div></li>';
   }).join("");
+  el.scrollTop = top;
 }
 
 // D26: candidate questions answered from the recruiter's info pack — the section verbatim, or
@@ -649,18 +811,18 @@ function renderPack(pack) {
   $("pack-h").hidden = !on;
   $("pack-answers").hidden = !on;
   if (!on) { lastPackSig = null; $("pack-answers").innerHTML = ""; return; }
-  const sig = JSON.stringify(pack.answers || []);
+  const sig = window.scI18n.lang + JSON.stringify(pack.answers || []);
   if (sig === lastPackSig) return;
   lastPackSig = sig;
   $("pack-answers").innerHTML = (pack.answers || []).map((a) => {
     const answer = a.found
       ? '<p class="pk-heading">' + escapeHtml(a.heading) + '</p><p class="pk-body">' + escapeHtml(a.body) + '</p>'
-      : '<p class="pk-none">Not in your pack</p>';
+      : '<p class="pk-none">' + escapeHtml(t("pack.none")) + '</p>';
     return '<li class="pack-item' + (a.found ? ' found' : ' none') + '">' +
-      '<div class="pk-top"><span class="pk-label">Candidate asked</span><span class="pk-stamp">' +
+      '<div class="pk-top"><span class="pk-label">' + escapeHtml(t("pack.h")) + '</span><span class="pk-stamp">' +
       fmtStamp(a.t_start) + '</span></div>' +
       '<p class="pk-q">' + escapeHtml(a.question) + '</p>' + answer +
-      '<button type="button" data-action="dismiss-pack" data-key="' + escapeHtml(a.key) + '">Dismiss</button></li>';
+      '<button type="button" data-action="dismiss-pack" data-key="' + escapeHtml(a.key) + '">' + escapeHtml(t("proposal.dismiss")) + '</button></li>';
   }).join("");
 }
 
@@ -672,36 +834,107 @@ let lastTranscript = [];
 const pick = { qid: null, askedAt: 0 };
 
 function lineHtml(l) {
-  const who = l.speaker || "unknown";
-  const lang = l.lang ? ' [' + l.lang + ']' : '';
+  const who = escapeHtml(speakerLabel(l.speaker));
+  const lang = l.lang ? ' [' + escapeHtml(l.lang) + ']' : '';
   return '<span class="who">' + who + '</span><span class="stamp">' + fmtStamp(l.t_start) + lang +
     '</span><span class="body">' + escapeHtml(l.text) + '</span>';
 }
 
-function renderTranscript(lines) {
+// ── #2060 transcript: newest first (default) or oldest first (Settings), keyed + patched ───────
+// A line's key is speaker + start time: a new key is inserted (at the top, newest first); a known
+// key is updated IN PLACE (provisional → final). Only a reader at the "latest" edge follows new
+// lines; one who scrolled away stays exactly where they are (the first visible line is anchored)
+// and gets a "N new lines" button. #transcript-announce speaks each new FINAL line once.
+const tx = { unseen: 0, announced: new Set(), primed: false };
+const EDGE_PX = 24;
+
+function newestFirst() { return window.cockpitPrefs.get().order !== "oldest"; }
+function lineKey(l) { return (l.speaker || "unknown") + "|" + l.t_start; }
+function atLatestEdge(el) {
+  return newestFirst() ? el.scrollTop <= EDGE_PX
+    : el.scrollHeight - el.clientHeight - el.scrollTop <= EDGE_PX;
+}
+function firstVisibleLine(el) {
+  const top = el.getBoundingClientRect().top;
+  return Array.from(el.children).find((li) => li.getBoundingClientRect().bottom > top) || null;
+}
+function lineInnerHtml(l, picking, ok) {
+  if (!picking) return lineHtml(l);
+  return '<button type="button" class="pick-line" data-t="' + escapeHtml(l.t_start) + '"' +
+    (ok ? '' : ' disabled') + '><span class="visually-hidden">' + escapeHtml(t("pick.here")) + ' </span>' + lineHtml(l) + '</button>';
+}
+// Instant, never animated: an animation would be cut short by the next arriving line (the
+// anchoring sets scrollTop), and no motion means nothing to reduce for prefers-reduced-motion.
+function jumpToLatest(el) {
+  el.scrollTop = newestFirst() ? 0 : el.scrollHeight;
+}
+function syncNewLines() {
+  const btn = $("new-lines");
+  btn.hidden = !tx.unseen;
+  btn.textContent = t(newestFirst() ? "tx.new_top" : "tx.new_latest", { n: tx.unseen });
+}
+function announceLines(lines) {
+  const last = lines.slice(-3);
+  $("transcript-announce").textContent = last.map((l) => speakerLabel(l.speaker) + ": " + l.text).join(" · ");
+}
+
+function renderTranscript(lines, opts) {
   lastTranscript = lines || [];
   const el = $("transcript");
   const picking = pick.qid != null;
   el.classList.toggle("picking", picking);
   if (!lastTranscript.length) {
-    el.innerHTML = '<li class="empty">No transcript yet. Start live capture, or run the replay demo.</li>';
+    el.innerHTML = '<li class="empty">' + escapeHtml(t("transcript.empty")) + '</li>';
+    tx.unseen = 0;
+    syncNewLines();
     return;
   }
+  el.querySelectorAll("li:not([data-key])").forEach((li) => li.remove());   // the empty note
+  const follow = (opts && opts.reorder) || !el.children.length || atLatestEdge(el);
+  const anchor = follow ? null : firstVisibleLine(el);
+  const anchorAt = anchor ? anchor.getBoundingClientRect().top : 0;
   const active = document.activeElement;
   const focusedT = picking && active && active.classList.contains("pick-line") ? active.dataset.t : null;
-  el.innerHTML = lastTranscript.map((l) => {
-    const who = l.speaker || "unknown";
-    if (!picking) return '<li class="line ' + who + '">' + lineHtml(l) + '</li>';
-    const ok = l.t_start >= pick.askedAt;
-    return '<li class="line ' + who + '"><button type="button" class="pick-line" data-t="' + l.t_start +
-      '"' + (ok ? '' : ' disabled') + '><span class="visually-hidden">Save up to here: </span>' +
-      lineHtml(l) + '</button></li>';
-  }).join("");
+  const have = new Map();
+  Array.from(el.children).forEach((li) => have.set(li.dataset.key, li));
+  const fresh = [];
+  const seen = {};                          // a repeated speaker+start (a second replay) → key#n
+  const keyed = lastTranscript.map((l) => {
+    const base = lineKey(l);
+    seen[base] = (seen[base] || 0) + 1;
+    return { l: l, key: seen[base] > 1 ? base + "#" + seen[base] : base };
+  });
+  let cursor = el.firstElementChild;
+  (newestFirst() ? keyed.reverse() : keyed).forEach(({ l, key }) => {
+    const ok = !picking || l.t_start >= pick.askedAt;
+    const sig = JSON.stringify([l.text, l.speaker, l.lang, !!l.provisional, l.t_start, picking, ok,
+      window.scI18n.lang]);   // #2062: a language switch relabels the speaker in place
+    let li = have.get(key);
+    if (li) have.delete(key);
+    else { li = document.createElement("li"); li.dataset.key = key; }
+    if (li.dataset.sig !== sig) {
+      li.dataset.sig = sig;
+      li.className = "line " + (l.speaker || "unknown") + (l.provisional ? " provisional" : "");
+      li.innerHTML = lineInnerHtml(l, picking, ok);
+    }
+    if (!l.provisional && !tx.announced.has(key)) { tx.announced.add(key); fresh.push(l); }
+    if (li === cursor) cursor = cursor.nextElementSibling;
+    else el.insertBefore(li, cursor);
+  });
+  have.forEach((li) => li.remove());
+  if (follow) {
+    jumpToLatest(el);
+    tx.unseen = 0;
+  } else {
+    if (anchor && anchor.isConnected) el.scrollTop += anchor.getBoundingClientRect().top - anchorAt;
+    if (tx.primed) tx.unseen += fresh.length;
+  }
+  if (tx.primed && fresh.length) announceLines(fresh);
+  tx.primed = true;                         // the history loaded at boot is not read out
+  syncNewLines();
   if (focusedT != null) {
     const again = el.querySelector('.pick-line[data-t="' + CSS.escape(focusedT) + '"]');
-    if (again) again.focus();
-  } else if (!picking) {
-    el.scrollTop = el.scrollHeight;
+    if (again && again !== document.activeElement) again.focus();
   }
 }
 
@@ -713,11 +946,11 @@ function startPick(qid, askedAt) {
   pick.qid = qid;
   pick.askedAt = Number.isFinite(askedAt) ? askedAt : 0;
   $("pick-bar").hidden = false;
-  $("pick-status").textContent = "Saving " + qid + " — choose the last transcript line of the answer " +
-    "(click, or ↑/↓ then Enter; Esc cancels)";
+  setText($("pick-status"), "pick.status", { id: qid });
   renderTranscript(lastTranscript);
   const eligible = pickLines();
-  if (eligible.length) eligible[eligible.length - 1].focus();   // the latest line is the likely bound
+  // the latest line is the likely bound: on top when newest-first (#2060), else at the bottom
+  if (eligible.length) eligible[newestFirst() ? 0 : eligible.length - 1].focus();
   else $("pick-cancel").focus();
 }
 
@@ -725,7 +958,7 @@ function endPick(returnFocus) {
   const qid = pick.qid;
   pick.qid = null;
   $("pick-bar").hidden = true;
-  $("pick-status").textContent = "";
+  plainText($("pick-status"), "");
   renderTranscript(lastTranscript);
   if (returnFocus && qid) {
     const btn = document.querySelector('button[data-action="pick-up-to"][data-qid="' + CSS.escape(qid) + '"]');
@@ -764,13 +997,24 @@ function escapeHtml(s) {
 function captureNotesFocus() {
   const el = document.activeElement;
   if (!el || !el.dataset) return null;
+  const inView = inBankView(el);
   if (el.dataset.notesQid != null) {
-    return { qid: el.dataset.notesQid, value: el.value, start: el.selectionStart, end: el.selectionEnd };
+    return { qid: el.dataset.notesQid, value: el.value, start: el.selectionStart, end: el.selectionEnd, inView };
   }
   if (el.dataset.qid != null && el.closest("#questions")) {
-    return { qid: el.dataset.qid, action: el.dataset.action || "", to: el.dataset.to || "" };
+    return { qid: el.dataset.qid, action: el.dataset.action || "", to: el.dataset.to || "", inView };
   }
   return null;
+}
+// #2060: only a control the interviewer can SEE is kept in view after a re-render — one they
+// scrolled away from stays put, so a broadcast never drags the bank back to it.
+function inBankView(el) {
+  const box = $("bank-scroll");
+  if (!box.contains(el)) return false;
+  const head = box.querySelector(".bank-head");
+  const c = box.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  return r.bottom > c.top + (head ? head.offsetHeight : 0) && r.top < c.bottom;
 }
 function restoreNotesFocus(saved) {
   if (!saved) return;
@@ -779,17 +1023,22 @@ function restoreNotesFocus(saved) {
       ? 'button[data-action="' + CSS.escape(saved.action) + '"][data-qid="' + CSS.escape(saved.qid) + '"]'
       : 'button[data-to="' + CSS.escape(saved.to) + '"][data-qid="' + CSS.escape(saved.qid) + '"]';
     const btn = document.querySelector("#questions " + sel);
-    if (btn && !btn.disabled) btn.focus();
+    if (btn && !btn.disabled) {
+      btn.focus({ preventScroll: true });   // #2060: kept in view inside the bank, page still
+      if (saved.inView) keepInView(btn);
+    }
     return;
   }
   const el = document.querySelector('textarea[data-notes-qid="' + CSS.escape(saved.qid) + '"]');
   if (!el) return;
   el.value = saved.value;
-  el.focus();
+  el.focus({ preventScroll: true });
+  if (saved.inView) keepInView(el);
   try { el.setSelectionRange(saved.start, saved.end); } catch (e) { /* ignore */ }
 }
 
 function render(state) {
+  lastState = state;
   PRIMARY = (state.languages && state.languages.primary) || "en";
   $("job-title").textContent = state.job.title;
   $("candidate").textContent = state.candidate + " · " + PRIMARY +
@@ -813,17 +1062,18 @@ function syncReplay(r) {
   if (r.running) {
     replayOn = true;
     $("replay-btn").disabled = true;
-    setLive("replaying…", true);
+    setLive("cockpit.replaying", true);
     return;
   }
   if (!replayOn) return;   // only the running → finished transition resets the pill
-  endReplay(r.error ? "replay failed: " + r.error : "");
+  endReplay((window.scI18n.lang === "pl" && r.error_pl) || r.error || "");
 }
+// errorText = the reason the replay failed ("" = it finished): shown as "replay failed: …"
 function endReplay(errorText) {
   replayOn = false;
   $("replay-btn").disabled = false;
-  if (errorText) setLive(errorText, false);
-  else setLive("live", true);   // back to idle: the events socket is still connected
+  if (errorText) setLive("cockpit.replay_failed", false, { e: errorText });
+  else setLive("cockpit.live", true);   // back to idle: the events socket is still connected
 }
 
 // ── Live capture (M4, D13/D24; saves + Stop per D25): mic + call-tab audio → 16 kHz PCM16 → ws:/audio, one socket per role ──
@@ -873,15 +1123,20 @@ function workletSource() {
     "registerProcessor('pcm-resampler', PcmResampler);\n";
 }
 
+// meta: a catalogue key ({key, vars}) that follows a language switch, or composed text
 function setRole(role, state, meta) {
   const li = $("role-" + role);
   li.dataset.state = state;
-  if (meta != null) $("role-" + role + "-meta").textContent = meta;
+  const el = $("role-" + role + "-meta");
+  if (meta == null) return;
+  if (typeof meta === "object") setText(el, meta.key, meta.vars);
+  else plainText(el, meta);
 }
 
 function setLiveStatus(text, isError) {
   const el = $("live-status");
-  el.textContent = text;
+  if (typeof text === "object") setText(el, text.key, text.vars);
+  else plainText(el, text);
   el.classList.toggle("err", !!isError);
 }
 
@@ -897,8 +1152,7 @@ function renderSaved(saved) {
   code.dataset.cmd = cmd;
   const path = saved.path || (saved.session_dir + "/transcript.json");
   const n = saved.lines || 0;
-  $("live-saved-path").textContent =
-    "Saved " + n + " line" + (n === 1 ? "" : "s") + " to " + path + ".";
+  $("live-saved-path").textContent = t("live.saved_path", { lines: t("count.lines", { n: n }), path: path });
   box.hidden = false;
 }
 
@@ -906,23 +1160,33 @@ function renderLive(lv) {
   // Server truth for the role meters; the local capture state owns the dot colour while running.
   if (!lv) return;
   renderSaved(lv.saved);
+  // #2053: only when the server keeps it; #2068: a failed WAV write changes the line (per role)
+  const stopped = lv.keep_audio_stopped || [];
+  $("live-keep-audio").hidden = lv.keep_audio !== true || stopped.length > 0;
+  const off = $("live-keep-audio-stopped");
+  off.hidden = !stopped.length;
+  off.textContent = stopped.map((s) => t("live.keep_audio_stopped", {
+    role: t("speaker." + s.role),
+    reason: s.errno === 28 ? t("live.keep_audio_disk_full") : s.reason,   // 28 = ENOSPC
+  })).join(" ");
   LIVE_ROLES.forEach((role) => {
     const r = lv.roles && lv.roles[role];
     const local = live.sockets[role];
-    if (!r) { if (!local) setRole(role, "off", "off"); return; }
-    const meta = r.seconds.toFixed(1) + " s · " + r.segments + " seg";
-    if (local && local.readyState === 1) setRole(role, "on", meta);
-    else setRole(role, live.running ? "connecting" : "off", r.connected ? meta : meta + " · closed");
+    if (!r) { if (!local) setRole(role, "off", { key: "live.off" }); return; }
+    const vars = { s: r.seconds.toFixed(1), n: r.segments };
+    if (local && local.readyState === 1) setRole(role, "on", { key: "live.role_meta", vars: vars });
+    else setRole(role, live.running ? "connecting" : "off",
+      { key: r.connected ? "live.role_meta" : "live.role_meta_closed", vars: vars });
   });
   if (live.running) {
     const pending = lv.pending_segments || 0;
-    setLiveStatus("streaming (" + live.mode + ")" + (pending ? " · decoding " + pending : "") +
-      (live.dropped ? " · dropped " + live.dropped : ""), false);
+    setLiveStatus(t("live.streaming", { mode: live.mode }) +
+      (pending ? t("live.decoding", { n: pending }) : "") +
+      (live.dropped ? t("live.dropped", { n: live.dropped }) : ""), false);
   } else if (lv.lines) {
     // #988: after Stop the server drains the decode backlog and saves transcript.json (D18: purgeable)
-    const saved = lv.saved ? " · transcript saved to the session folder (" + lv.saved.lines +
-      " line" + (lv.saved.lines === 1 ? "" : "s") + ")" : "";
-    setLiveStatus("stopped · " + lv.lines + " live line" + (lv.lines === 1 ? "" : "s") + saved, false);
+    const saved = lv.saved ? t("live.stopped_saved", { lines: t("count.lines", { n: lv.saved.lines }) }) : "";
+    setLiveStatus(t("live.stopped_lines", { lines: t("count.live_lines", { n: lv.lines }) }) + saved, false);
   }
 }
 
@@ -932,16 +1196,17 @@ function openAudioSocket(role) {
     const ws = new WebSocket(proto + "//" + location.host + "/audio?role=" + role);
     ws.binaryType = "arraybuffer";
     let ready = false;
-    setRole(role, "connecting", "connecting…");
+    const who = speakerLabel(role);
+    setRole(role, "connecting", { key: "cockpit.connecting" });
     ws.onmessage = (ev) => {
       let msg = {};
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.type === "ready") { ready = true; setRole(role, "on", "0.0 s"); resolve(ws); }
-      else if (msg.type === "error") { setRole(role, "error", msg.error); reject(new Error(role + ": " + msg.error)); }
-      else if (msg.type === "ended") { setRole(role, "off", (msg.segments || 0) + " seg · closed"); }
+      if (msg.type === "ready") { ready = true; setRole(role, "on", { key: "live.role_meta", vars: { s: "0.0", n: 0 } }); resolve(ws); }
+      else if (msg.type === "error") { setRole(role, "error", msg.error); reject(new Error(who + ": " + msg.error)); }
+      else if (msg.type === "ended") { setRole(role, "off", { key: "live.role_meta_closed", vars: { s: "–", n: msg.segments || 0 } }); }
     };
-    ws.onerror = () => { if (!ready) { setRole(role, "error", "refused"); reject(new Error(role + ": socket refused (consent? server?)")); } };
-    ws.onclose = () => { if (!ready) reject(new Error(role + ": socket closed before ready")); if (live.running) setRole(role, "error", "socket closed"); };
+    ws.onerror = () => { if (!ready) { setRole(role, "error", { key: "live.refused" }); reject(new Error(t("live.sock_refused", { role: who }))); } };
+    ws.onclose = () => { if (!ready) reject(new Error(t("live.sock_closed_early", { role: who }))); if (live.running) setRole(role, "error", { key: "live.sock_closed" }); };
     ws.onopen = () => ws.send(JSON.stringify({ type: "hello", sample_rate: TARGET_RATE, format: "pcm16", channels: 1 }));
   });
 }
@@ -985,24 +1250,24 @@ async function attachSource(ctx, stream, role) {
 async function startLive() {
   if (live.running) return;
   const md = navigator.mediaDevices;
-  if (!md || !md.getUserMedia) { setLiveStatus("this browser cannot capture audio — use post-hoc upload", true); return; }
-  if (!md.getDisplayMedia) { setLiveStatus("this browser cannot share tab audio — use post-hoc upload", true); return; }
+  if (!md || !md.getUserMedia) { setLiveStatus({ key: "live.no_capture" }, true); return; }
+  if (!md.getDisplayMedia) { setLiveStatus({ key: "live.no_tab_audio" }, true); return; }
   $("live-start").disabled = true;
   live.dropped = 0;
   try {
-    setLiveStatus("requesting microphone…", false);
+    setLiveStatus({ key: "live.requesting_mic" }, false);
     const mic = await md.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
-    setLiveStatus("pick the CALL TAB and tick “Share tab audio”…", false);
+    setLiveStatus({ key: "live.pick_tab" }, false);
     const tab = await md.getDisplayMedia({ video: true, audio: true, selfBrowserSurface: "exclude", systemAudio: "include" });
-    tab.getVideoTracks().forEach((t) => t.stop());      // audio only; the video was the price of the picker
+    tab.getVideoTracks().forEach((tr) => tr.stop());      // audio only; the video was the price of the picker
     if (!tab.getAudioTracks().length) {
-      mic.getTracks().forEach((t) => t.stop());
-      throw new Error("no tab audio was shared — choose a tab and tick “Share tab audio”");
+      mic.getTracks().forEach((tr) => tr.stop());
+      throw new Error(t("live.no_tab_shared"));
     }
     live.tracks = [...mic.getAudioTracks(), ...tab.getAudioTracks()];
-    tab.getAudioTracks()[0].addEventListener("ended", () => { if (live.running) stopLive("tab sharing stopped"); });
+    tab.getAudioTracks()[0].addEventListener("ended", () => { if (live.running) stopLive(t("live.tab_stopped")); });
 
-    setLiveStatus("connecting…", false);
+    setLiveStatus({ key: "cockpit.connecting" }, false);
     const [wsI, wsC] = await Promise.all([openAudioSocket("interviewer"), openAudioSocket("candidate")]);
     live.sockets.interviewer = wsI;
     live.sockets.candidate = wsC;
@@ -1015,11 +1280,11 @@ async function startLive() {
     live.running = true;
     $("live-stop").disabled = false;
     $("live-stop").focus();                  // Start just disabled itself; keep keyboard focus in the panel
-    setLiveStatus("streaming (" + live.mode + ") · " + live.ctx.sampleRate + " Hz → " + TARGET_RATE + " Hz", false);
+    setLiveStatus(t("live.streaming", { mode: live.mode }) + " · " + live.ctx.sampleRate + " Hz → " + TARGET_RATE + " Hz", false);
   } catch (err) {
     await teardownLive();
-    setLiveStatus("could not start: " + (err && err.message ? err.message : err), true);
-    LIVE_ROLES.forEach((r) => { if ($("role-" + r).dataset.state !== "error") setRole(r, "off", "off"); });
+    setLiveStatus({ key: "live.could_not_start", vars: { e: err && err.message ? err.message : String(err) } }, true);
+    LIVE_ROLES.forEach((r) => { if ($("role-" + r).dataset.state !== "error") setRole(r, "off", { key: "live.off" }); });
     $("live-start").disabled = false;
   }
 }
@@ -1046,9 +1311,9 @@ async function teardownLive() {
 async function stopLive(reason) {
   if (!live.running) return;
   $("live-stop").disabled = true;
-  setLiveStatus(reason ? reason + " — stopping…" : "stopping…", false);
+  setLiveStatus(reason ? { key: "live.stopping_why", vars: { reason: reason } } : { key: "live.stopping" }, false);
   await teardownLive();
-  setLiveStatus("stopped" + (reason ? " (" + reason + ")" : "") + " — the last segments finish decoding", false);
+  setLiveStatus(reason ? { key: "live.stopped_why", vars: { reason: reason } } : { key: "live.stopped" }, false);
   $("live-start").disabled = false;
   $("live-start").focus();
 }
@@ -1059,25 +1324,28 @@ async function transition(qid, to) {
   // answer has a start on a live call (a confirmed proposal stamps its own matched line).
   if (to === "asked" && lastTranscript.length) body.at = lastTranscript[lastTranscript.length - 1].t_start;
   const r = await fetch("/question/" + encodeURIComponent(qid) + "/state", {
-    method: "POST", headers: { "Content-Type": "application/json" },
+    method: "POST", headers: jsonHeaders(),
     body: JSON.stringify(body),
   });
-  if (!r.ok) {
-    const err = await r.json().catch(() => ({}));
-    setLive("rejected: " + (err.error || r.status), false);
-  }
+  if (!r.ok) await showRejected(r);
   // the /events broadcast re-renders; no optimistic update needed.
+}
+
+// #2062: the server answers in the interface language (`message`; `error` stays its machine form)
+function jsonHeaders() {
+  return { "Content-Type": "application/json", "X-UI-Lang": window.scI18n.lang };
+}
+async function showRejected(r) {
+  const err = await r.json().catch(() => ({}));
+  setLive("cockpit.rejected", false, { e: err.message || err.error || r.status });
 }
 
 async function postJson(url, body) {
   const r = await fetch(url, {
-    method: "POST", headers: { "Content-Type": "application/json" },
+    method: "POST", headers: jsonHeaders(),
     body: JSON.stringify(body || {}),
   });
-  if (!r.ok) {
-    const err = await r.json().catch(() => ({}));
-    setLive("rejected: " + (err.error || r.status), false);
-  }
+  if (!r.ok) await showRejected(r);
   return r;
   // the /events broadcast re-renders; no optimistic update needed.
 }
@@ -1093,17 +1361,18 @@ function confirmProposal(qid) { return postJson("/proposals/" + encodeURICompone
 function dismissProposal(qid) { return postJson("/proposals/" + encodeURIComponent(qid) + "/dismiss", {}); }
 function dismissPack(key) { return postJson("/pack/" + encodeURIComponent(key) + "/dismiss", {}); }
 
-function setLive(text, on) {
+// the status pill: a catalogue key (kept on the element, so a language switch relabels it)
+function setLive(key, on, vars) {
   const el = $("live");
-  el.textContent = text;
+  setText(el, key, vars);
   el.classList.toggle("on", !!on);
 }
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(proto + "//" + location.host + "/events");
-  ws.onopen = () => setLive("live", true);
-  ws.onclose = () => { setLive("disconnected — retrying", false); setTimeout(connect, 1500); };
+  ws.onopen = () => setLive("cockpit.live", true);
+  ws.onclose = () => { setLive("cockpit.disconnected", false); setTimeout(connect, 1500); };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "consent_required") { showGate(msg.disclosure); return; }
@@ -1114,7 +1383,17 @@ function connect() {
 function showGate(disclosure) {
   $("app").hidden = true;
   $("gate").hidden = false;
+  lastGate = disclosure;
   renderDisclosure(disclosure, $("gate-disclosure"));
+}
+
+// #2059: show the other wording of one question (or back) — a local re-render, focus kept.
+function toggleWording(qid) {
+  if (otherWordingShown.has(qid)) otherWordingShown.delete(qid);
+  else otherWordingShown.add(qid);
+  const saved = captureNotesFocus();
+  renderQuestions(lastQuestions);
+  restoreNotesFocus(saved);
 }
 
 async function boot() {
@@ -1134,6 +1413,7 @@ async function boot() {
     const btn = e.target.closest("button[data-qid]");
     if (!btn || btn.disabled) return;
     if (btn.dataset.action === "save-answer") saveAnswer(btn.dataset.qid);
+    else if (btn.dataset.action === "toggle-wording") toggleWording(btn.dataset.qid);
     else if (btn.dataset.action === "pick-up-to") startPick(btn.dataset.qid, Number(btn.dataset.askedAt));
     else if (btn.dataset.to) transition(btn.dataset.qid, btn.dataset.to);
   });
@@ -1142,6 +1422,16 @@ async function boot() {
     if (b && !b.disabled) pickLine(Number(b.dataset.t));
   });
   $("transcript").addEventListener("keydown", pickKeydown);
+  $("transcript").addEventListener("scroll", () => {      // back at the latest edge → caught up
+    if (tx.unseen && atLatestEdge($("transcript"))) { tx.unseen = 0; syncNewLines(); }
+  }, { passive: true });
+  $("new-lines").addEventListener("click", () => {
+    const el = $("transcript");
+    tx.unseen = 0;
+    syncNewLines();
+    el.focus({ preventScroll: true });       // the button hid itself; focus lands on the list
+    jumpToLatest(el);
+  });
   $("pick-bar").addEventListener("keydown", pickKeydown);
   $("pick-cancel").addEventListener("click", () => endPick(true));
   // Notes: send on blur (and Ctrl/Cmd+Enter) so a broadcast never fights the caret.
@@ -1169,11 +1459,10 @@ async function boot() {
     const code = $("analyse-cmd");
     const cmd = code.dataset.cmd || code.textContent;
     const btn = $("analyse-copy");
-    const label = btn.textContent;
     try {
       await navigator.clipboard.writeText(cmd);   // loopback (localhost) is a secure context
-      btn.textContent = "Copied";
-      setTimeout(() => { btn.textContent = label; }, 1200);
+      setText(btn, "live.copied");
+      setTimeout(() => { setText(btn, "live.copy"); }, 1200);
     } catch (e) {
       // clipboard blocked → select the command text so the interviewer can copy it by hand
       const range = document.createRange();
@@ -1186,21 +1475,21 @@ async function boot() {
   window.addEventListener("beforeunload", () => { if (live.running) teardownLive(); });
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     $("live-start").disabled = true;
-    setLiveStatus("this browser cannot share tab audio — use post-hoc upload", true);
+    setLiveStatus({ key: "live.no_tab_audio" }, true);
   }
   $("replay-btn").addEventListener("click", async () => {
     replayOn = true;
     $("replay-btn").disabled = true;
-    setLive("replaying…", true);
+    setLive("cockpit.replaying", true);
     // the pill returns to idle when a snapshot says the replay finished (syncReplay)
     try {
-      const r = await fetch("/replay?delay=0.7", { method: "POST" });
+      const r = await fetch("/replay?delay=0.7", { method: "POST", headers: { "X-UI-Lang": window.scI18n.lang } });
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
-        endReplay("replay failed: " + (err.error || r.status));
+        endReplay(err.message || err.error || String(r.status));
       }
     } catch (e) {
-      endReplay("replay failed: the cockpit server is not reachable");
+      endReplay(t("cockpit.unreachable"));
     }
   });
 }
@@ -1215,7 +1504,7 @@ function initSplit() {
   const show = (v) => {
     const n = Math.round(v);
     handle.setAttribute("aria-valuenow", String(n));
-    handle.setAttribute("aria-valuetext", "question bank " + n + "% of the width");
+    handle.setAttribute("aria-valuetext", t("split.valuetext", { n: n }));
   };
   const setSplit = (v, persist) => {
     v = P.clampSplit(v);
@@ -1268,7 +1557,7 @@ function initSplit() {
   return refresh;
 }
 
-// ── #2022 Settings: font / theme / text size, applied live and kept by window.cockpitPrefs ──────
+// ── #2022 Settings: font / theme / text size / language, applied live, kept by cockpitPrefs ─────
 function initSettings(refreshSplit) {
   const P = window.cockpitPrefs;
   const dlg = $("settings");
@@ -1277,12 +1566,11 @@ function initSettings(refreshSplit) {
   const sync = () => {
     const p = P.get();
     Object.keys(P.CHOICES).forEach((k) => {
-      const radio = form.querySelector('input[name="' + CSS.escape(k) + '"][value="' + CSS.escape(p[k]) + '"]');
+      const v = k === "lang" ? window.scI18n.lang : p[k];   // no stored language = the browser's
+      const radio = form.querySelector('input[name="' + CSS.escape(k) + '"][value="' + CSS.escape(v) + '"]');
       if (radio) radio.checked = true;
     });
-    $("settings-storage").textContent = P.storageOk()
-      ? "Kept in this browser only — never in the session folder."
-      : "Browser storage is blocked here, so these settings last until you reload.";
+    setText($("settings-storage"), P.storageOk() ? "settings.storage_ok" : "settings.storage_blocked");
   };
   opener.addEventListener("click", () => {
     sync();
@@ -1290,20 +1578,32 @@ function initSettings(refreshSplit) {
     else dlg.setAttribute("open", "");
   });
   form.addEventListener("change", (e) => {
-    const t = e.target;
-    if (!t || !Object.prototype.hasOwnProperty.call(P.CHOICES, t.name)) return;
-    P.set({ [t.name]: t.value });
+    const el = e.target;
+    if (!el || !Object.prototype.hasOwnProperty.call(P.CHOICES, el.name)) return;
+    P.set({ [el.name]: el.value });
     sync();
+    if (el.name === "order") renderTranscript(lastTranscript, { reorder: true });   // #2060
   });
   $("settings-reset").addEventListener("click", () => {
     P.reset();
     sync();
     refreshSplit();
+    renderTranscript(lastTranscript, { reorder: true });
   });
   dlg.addEventListener("close", () => opener.focus());
+  return refreshSplit;
 }
 
-initSettings(initSplit());
+// #2062: a language switch (Settings, or Reset → the browser's) re-renders in place, no reload:
+// static text by scI18n.apply(), the session view from the last snapshot, the split's value text.
+const refreshSplitLabel = initSettings(initSplit());
+let lastGate = null;
+window.scI18n.onChange(() => {
+  if (lastState) render(lastState);
+  else if (lastGate) renderDisclosure(lastGate, $("gate-disclosure"));
+  syncNewLines();
+  refreshSplitLabel();
+});
 boot();
 </script>
 </body>

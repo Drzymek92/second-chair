@@ -110,7 +110,10 @@ def editor_body(draft: dict) -> dict:
 
 def test_pages_and_assets_are_served_with_a_csp(client: TestClient) -> None:
     home = client.get("/")
-    assert home.status_code == 200 and "<title>Second Chair workspace</title>" in home.text
+    assert home.status_code == 200 and ">Second Chair workspace</title>" in home.text
+    assert client.get("/static/i18n.js").headers["content-type"].startswith("text/javascript")
+    cats = client.get("/static/i18n/catalogues.js")  # #2062: served with the pages
+    assert cats.status_code == 200 and cats.text.count("window.SC_I18N_CATALOGUES = ") == 1
     assert "default-src 'self'" in home.headers["content-security-policy"]
     job = client.get("/job/anything")
     assert job.status_code == 200 and 'id="editor"' in job.text

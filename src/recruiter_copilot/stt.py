@@ -257,6 +257,70 @@ def build_bias_prompts(
     return out
 
 
+# ── short / unsure segments (pure; tested without a model) — #2063, every one opt-in ───────
+
+
+def context_tail(text: str, max_chars: int) -> str:
+    """The last ``max_chars`` of a line, cut at a word boundary ("" when nothing fits)."""
+    text = " ".join((text or "").split())
+    if max_chars <= 0 or not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    tail = text[-max_chars:]
+    if text[-max_chars - 1] != " ":  # the cut fell inside a word: drop that partial word
+        tail = tail.split(" ", 1)[1] if " " in tail else ""
+    return tail.strip()
+
+
+def merge_prompts(bias: str | None, context: str | None) -> str | None:
+    """#976 bias seeds first, the role's own previous words last (closest to the new audio)."""
+    parts = [p for p in (bias, context) if p]
+    return " ".join(parts) if parts else None
+
+
+@dataclass
+class RoleTurn:
+    """What a role's previous decoded line leaves for its next segment (#2063). Per role."""
+
+    language: str = ""
+    text: str = ""
+
+
+def unsure_language_plan(
+    *,
+    mode: str,
+    vote_language: str,
+    vote_probability: float,
+    decided_language: str,
+    seconds: float,
+    last_language: str,
+    policy: LanguagePolicy,
+    unsure_seconds: float,
+    unsure_prob: float,
+    override_prob: float,
+) -> tuple[str, str]:
+    """``(decode mode, language)`` for one segment under STT_LANGUAGE_UNSURE_MODE (#2063).
+
+    ``decided_language`` is today's D20 decision (vote if trusted, else primary). A segment is
+    "unsure" when it is shorter than ``unsure_seconds`` or its vote is below ``unsure_prob``; a
+    sure segment, a monolingual session or ``mode="off"`` returns ``("off", decided_language)``.
+    ``sticky``: keep the role's ``last_language`` (primary when it has none) unless the vote names a
+    session language with ``vote_probability >= override_prob``. ``rescore``: decode both session
+    languages, the caller keeps the higher avg_logprob.
+    """
+    if mode == "off" or not policy.is_bilingual:
+        return "off", decided_language
+    if seconds >= unsure_seconds and vote_probability >= unsure_prob:
+        return "off", decided_language
+    if mode == "rescore":
+        return "rescore", decided_language
+    if vote_language in policy.candidates and vote_probability >= override_prob:
+        return "off", vote_language
+    last = last_language if last_language in policy.candidates else policy.primary
+    return "off", last
+
+
 # ── local provider ────────────────────────────────────────────────────────────────────────
 
 
@@ -268,18 +332,46 @@ class LocalWhisperProvider:
         settings: Settings,
         model: object | None = None,
         bias_prompts: dict[str, str] | None = None,
+        models: dict[str, object] | None = None,
     ) -> None:
         self.settings = settings
         self.device = settings.resolved_stt_device()
         self.compute_type = settings.resolved_stt_compute_type()
         self.name = f"faster-whisper:{settings.stt_model}[{self.device}/{self.compute_type}]"
+        role_models = self.role_models()
+        if role_models:  # #2063: only when a per-role model differs from STT_MODEL
+            self.name += " " + " ".join(f"{r}={m}" for r, m in role_models.items())
         self._model = model
+        # #2063: models other than ``stt_model`` by name (a per-role override); loaded lazily
+        self._models: dict[str, object] = dict(models or {})
+        self._active_model = ""  # "" = ``stt_model``; set only for the duration of decode_role
+        self._turn: RoleTurn | None = None  # the decoding role's previous line, during decode_role
+        self._last_vote: tuple[str, float] = ("", 0.0)  # the raw whole-segment vote (#2063)
+        self.turns: dict[str, RoleTurn] = {}  # role → its previous decoded line (#2063)
         # language → initial_prompt (#976). Empty by default: an unbiased decode passes no
         # initial_prompt at all, so behaviour is byte-for-byte the pre-#976 path.
         self.bias_prompts: dict[str, str] = dict(bias_prompts or {})
 
+    def role_models(self) -> dict[str, str]:
+        """#2063: role → model name, only for roles whose model differs from ``stt_model``."""
+        s = self.settings
+        pairs = (
+            (Speaker.INTERVIEWER.value, s.stt_model_interviewer),
+            (Speaker.CANDIDATE.value, s.stt_model_candidate),
+        )
+        return {role: name for role, name in pairs if name and name != s.stt_model}
+
+    def uses_role_state(self) -> bool:
+        """True when any #2063 setting needs the segment's role; False = plain ``decode``."""
+        s = self.settings
+        return bool(
+            s.stt_context_prompt or s.stt_language_unsure_mode != "off" or self.role_models()
+        )
+
     @property
     def model(self) -> object:
+        if self._active_model:
+            return self._named_model(self._active_model)
         if self._model is None:
             from faster_whisper import WhisperModel  # noqa: PLC0415 — optional [local] extra
 
@@ -295,6 +387,64 @@ class LocalWhisperProvider:
             )
             logger.info("model loaded in %.2fs", time.perf_counter() - t0)
         return self._model
+
+    def _named_model(self, name: str) -> object:
+        """#2063: a per-role model other than ``stt_model``, loaded once on first use."""
+        if name not in self._models:
+            from faster_whisper import WhisperModel  # noqa: PLC0415 — optional [local] extra
+
+            logger.info(
+                "loading per-role faster-whisper model=%s device=%s compute_type=%s",
+                name,
+                self.device,
+                self.compute_type,
+            )
+            t0 = time.perf_counter()
+            self._models[name] = WhisperModel(
+                name, device=self.device, compute_type=self.compute_type
+            )
+            logger.info("model %s loaded in %.2fs", name, time.perf_counter() - t0)
+        return self._models[name]
+
+    def decode_role(
+        self, audio: np.ndarray, policy: LanguagePolicy, speaker: Speaker | str | None
+    ) -> DecodedSegment:
+        """``decode`` with the segment's role known (#2063): per-role model, the role's own
+        previous line as context, the role's previous language for ``sticky``.
+
+        With every #2063 setting off this IS ``decode`` (nothing else runs). A segment without a
+        role (mono / UNKNOWN) gets no context — it could be either role's speech — but still uses
+        the unsure-language mode, with its own state."""
+        if not self.uses_role_state():
+            return self.decode(audio, policy)
+        role = speaker.value if isinstance(speaker, Speaker) else str(speaker or "unknown")
+        known = role in (Speaker.INTERVIEWER.value, Speaker.CANDIDATE.value)
+        turn = self.turns.setdefault(role, RoleTurn())
+        s = self.settings
+        seconds = len(audio) / s.sample_rate if s.sample_rate else 0.0
+        context_on = (
+            s.stt_context_prompt
+            and known
+            and (s.stt_context_max_seconds <= 0 or seconds < s.stt_context_max_seconds)
+        )
+        self._turn = RoleTurn(turn.language, turn.text if context_on else "")
+        self._active_model = self.role_models().get(role, "")
+        try:
+            result = self.decode(audio, policy)
+        finally:
+            self._turn = None
+            self._active_model = ""
+        if result.text:
+            turn.language, turn.text = result.language, result.text
+        return result
+
+    def _prompt_for(self, language: str) -> str | None:
+        """The ``initial_prompt`` for one decode: #976 seeds, then the role's context (#2063)."""
+        bias = self.bias_prompts.get(language)
+        turn = self._turn
+        if turn is None or not turn.text or turn.language != language:
+            return bias
+        return merge_prompts(bias, context_tail(turn.text, self.settings.stt_context_max_chars))
 
     def decode(self, audio: np.ndarray, policy: LanguagePolicy) -> DecodedSegment:
         audio = np.asarray(audio, dtype=np.float32).flatten()
@@ -338,8 +488,8 @@ class LocalWhisperProvider:
             "language": language,
             "vad_filter": True,
         }
-        prompt = self.bias_prompts.get(language)
-        if prompt:  # only when biasing is on and there is a prompt for this language (#976)
+        prompt = self._prompt_for(language)
+        if prompt:  # only when biasing (#976) or role context (#2063) is on and has text
             kwargs["initial_prompt"] = prompt
         segments_iter, _info = self.model.transcribe(audio, **kwargs)  # type: ignore[attr-defined]
         return [
@@ -396,17 +546,17 @@ class LocalWhisperProvider:
         language, probability = self.decide_language(audio, policy)
         base = DecodePlan("off", language, probability)
         s = self.settings
-        if s.stt_codeswitch_mode == "off" or not s.stt_detect_language or not policy.is_bilingual:
-            return base
         seconds = len(audio) / s.sample_rate if s.sample_rate else 0.0
+        if s.stt_codeswitch_mode == "off" or not s.stt_detect_language or not policy.is_bilingual:
+            return self._unsure_plan(base, seconds, policy)
         if seconds < s.stt_codeswitch_min_seconds:
-            return base
+            return self._unsure_plan(base, seconds, policy)
         if s.stt_codeswitch_scan == "ends" and not self._ends_disagree(audio, policy):
-            return base
+            return self._unsure_plan(base, seconds, policy)
 
         runs = language_runs(self._detect_windows(audio, policy), s.stt_codeswitch_min_windows)
         if len({r.language for r in runs}) < 2:
-            return base
+            return self._unsure_plan(base, seconds, policy)
         spans = spans_from_runs(runs, seconds)
         ordered: list[str] = []
         for sp in spans:
@@ -427,6 +577,39 @@ class LocalWhisperProvider:
             languages=tuple(ordered),
             spans=spans,
         )
+
+    def _unsure_plan(self, base: DecodePlan, seconds: float, policy: LanguagePolicy) -> DecodePlan:
+        """#2063: STT_LANGUAGE_UNSURE_MODE for a segment no code-switch split claimed.
+
+        ``off`` (the default) returns ``base`` itself — the D20 decision, untouched."""
+        s = self.settings
+        if s.stt_language_unsure_mode == "off" or not s.stt_detect_language:
+            return base
+        vote_language, vote_probability = self._last_vote
+        mode, language = unsure_language_plan(
+            mode=s.stt_language_unsure_mode,
+            vote_language=vote_language,
+            vote_probability=vote_probability,
+            decided_language=base.language,
+            seconds=seconds,
+            last_language=self._turn.language if self._turn is not None else "",
+            policy=policy,
+            unsure_seconds=s.stt_language_unsure_seconds,
+            unsure_prob=s.stt_language_unsure_prob,
+            override_prob=s.stt_language_sticky_override_prob,
+        )
+        if mode == "rescore":
+            ordered = (language, *[c for c in policy.candidates if c != language])
+            return DecodePlan("rescore", language, base.probability, languages=ordered)
+        if language != base.language:
+            logger.info(
+                "unsure segment (%.1fs, vote %s p=%.2f) keeps the role's language %s",
+                seconds,
+                vote_language,
+                vote_probability,
+                language,
+            )
+        return DecodePlan("off", language, base.probability)
 
     def _ends_disagree(self, audio: np.ndarray, policy: LanguagePolicy) -> bool:
         """Cheap first stage: does this buffer END in a different language than it STARTS?
@@ -484,11 +667,13 @@ class LocalWhisperProvider:
         """
         if not self.settings.stt_detect_language or not policy.is_bilingual:
             return policy.primary, 1.0
+        self._last_vote = ("", 0.0)
         try:
             lang, prob, _ = self.model.detect_language(audio)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 — detection must never end a decode
             logger.exception("language detection failed — falling back to %s", policy.primary)
             return policy.primary, 0.0
+        self._last_vote = (str(lang), float(prob))  # #2063: the raw vote, for the unsure mode
         if lang in policy.candidates and prob >= self.settings.stt_language_min_prob:
             return lang, float(prob)
         logger.info(
@@ -582,8 +767,13 @@ def transcribe_segments(
     """Decode every segment into transcript lines, preserving timing and speaker tags."""
     lines: list[TranscriptLine] = []
     decoded: list[DecodedSegment] = []
+    # #2063: a provider with role-aware settings on gets the segment's role; otherwise plain decode
+    role_aware = callable(getattr(provider, "uses_role_state", None)) and provider.uses_role_state()
     for seg in segments:
-        result = provider.decode(seg.to_float32(), policy)
+        if role_aware:
+            result = provider.decode_role(seg.to_float32(), policy, seg.speaker)  # type: ignore[attr-defined]
+        else:
+            result = provider.decode(seg.to_float32(), policy)
         decoded.append(result)
         if not result.text:
             continue

@@ -13,7 +13,7 @@ Layout::
         live.db              # M3: transcript + question state (SQLite)
         transcript.json|.txt  # M1 post-hoc run, or the live call saved on Live Stop (#988)
         report_*.md|.html     # M2: exports
-        audio/                # only when KEEP_AUDIO=1
+        audio/                # only when KEEP_AUDIO=1: live <role>_<UTC>.wav per capture (#2053)
         .serve.lock           # #1142: PID of the `serve` process holding this folder (purged too)
 
 A doc file fills its bundle field only when that field is empty in ``session.json``, so a

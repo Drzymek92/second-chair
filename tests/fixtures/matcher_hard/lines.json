@@ -1,0 +1,108 @@
+{
+  "about": "#2049 — a harder SYNTHETIC matcher fixture (written for the bench, no real person). The bank is examples/sample_session's six questions (copied so the fixture stands alone). Each line is one interviewer turn, scored on its own against the whole bank (all questions open). expect = the bank id the line asks, or null. Positive categories: paraphrase, reordered, colloquial, partial (a clipped ask of a bank question, e.g. after a topic switch), cross_language (asked in a language the question has no wording in). Negative categories: near_miss (same topic, a different question), follow_up (digs into an answer, asks no bank question), logistics (rapport, admin, wrap-up), statement (no question at all).",
+  "bank": [
+    {
+      "id": "q1",
+      "text": {
+        "pl": "Opowiedz o ostatnim projekcie produkcyjnym w Pythonie — co było najtrudniejsze?",
+        "en": "Tell me about your last production Python project — what was hardest?"
+      },
+      "intent": "Depth of production Python experience"
+    },
+    {
+      "id": "q2",
+      "text": {
+        "pl": "Jaką funkcję opartą na LLM wdrożyłeś/-aś i jak wyglądała architektura?",
+        "en": "Which LLM-backed feature did you ship and what did the architecture look like?"
+      },
+      "intent": "Real LLM delivery, not tutorials"
+    },
+    {
+      "id": "q3",
+      "text": {
+        "pl": "Jak mierzyłeś/-aś, że zmiana modelu była lepsza?",
+        "en": "How did you measure that a model change was better?"
+      },
+      "intent": "Evaluation rigour"
+    },
+    {
+      "id": "q4",
+      "text": {
+        "en": "Describe a time you had to explain a technical trade-off to a non-technical stakeholder."
+      },
+      "intent": "English communication under load"
+    },
+    {
+      "id": "q5",
+      "text": {
+        "pl": "Gdzie i jak wdrażałeś/-aś modele w chmurze?",
+        "en": "Where and how did you deploy models in the cloud?"
+      },
+      "intent": "Cloud exposure"
+    },
+    {
+      "id": "q6",
+      "text": {
+        "pl": "W CV piszesz o 4 latach w firmie X — jaką rolę pełniłeś/-aś w ostatnim roku?",
+        "en": "Your CV says 4 years at company X — what was your role in the last year?"
+      },
+      "intent": "Consistency check against CV and previous conversation"
+    }
+  ],
+  "lines": [
+    {"id": "p01", "lang": "pl", "category": "paraphrase", "expect": "q1", "text": "Opowiedz mi o swoim ostatnim projekcie w Pythonie, który trafił na produkcję. Co sprawiło najwięcej trudności?"},
+    {"id": "p02", "lang": "en", "category": "colloquial", "expect": "q1", "text": "So, your most recent Python thing that actually went live — what was the toughest bit?"},
+    {"id": "p03", "lang": "en", "category": "reordered", "expect": "q1", "text": "What was the hardest part of the last Python project you put into production?"},
+    {"id": "p04", "lang": "pl", "category": "colloquial", "expect": "q1", "text": "No dobra, ten ostatni pythonowy projekt na produkcji — co tam było najgorsze?"},
+    {"id": "p05", "lang": "en", "category": "paraphrase", "expect": "q2", "text": "Can you walk me through an LLM-powered feature you shipped and how it was architected?"},
+    {"id": "p06", "lang": "pl", "category": "reordered", "expect": "q2", "text": "Jak wyglądała architektura tej funkcji z LLM, którą wdrożyłeś?"},
+    {"id": "p07", "lang": "en", "category": "partial", "expect": "q2", "text": "And the LLM feature you mentioned — what did its architecture look like?"},
+    {"id": "p08", "lang": "pl", "category": "colloquial", "expect": "q2", "text": "Wypuściłeś coś na modelach językowych? Jak to było poskładane od strony architektury?"},
+    {"id": "p09", "lang": "en", "category": "paraphrase", "expect": "q3", "text": "How did you know a new model version was actually an improvement?"},
+    {"id": "p10", "lang": "pl", "category": "paraphrase", "expect": "q3", "text": "Skąd wiedziałeś, że nowy model działa lepiej niż poprzedni?"},
+    {"id": "p11", "lang": "en", "category": "reordered", "expect": "q3", "text": "When you changed the model, how did you measure that it was better?"},
+    {"id": "p12", "lang": "pl", "category": "partial", "expect": "q3", "text": "A mierzenie — jak sprawdzałeś, że zmiana modelu coś poprawiła?"},
+    {"id": "p13", "lang": "en", "category": "paraphrase", "expect": "q4", "text": "Tell me about a time you explained a technical trade-off to someone non-technical, like a business stakeholder."},
+    {"id": "p14", "lang": "en", "category": "colloquial", "expect": "q4", "text": "Ever had to sell a tech trade-off to a manager who isn't technical? Walk me through it."},
+    {"id": "p15", "lang": "pl", "category": "cross_language", "expect": "q4", "text": "Opisz sytuację, w której musiałeś wytłumaczyć kompromis techniczny osobie nietechnicznej."},
+    {"id": "p16", "lang": "en", "category": "paraphrase", "expect": "q5", "text": "Where did you deploy your models, and how — what was the cloud setup?"},
+    {"id": "p17", "lang": "pl", "category": "colloquial", "expect": "q5", "text": "Gdzie te modele u was stały w chmurze i jak je wdrażaliście?"},
+    {"id": "p18", "lang": "en", "category": "partial", "expect": "q5", "text": "And deployment — where in the cloud did your models run?"},
+    {"id": "p19", "lang": "pl", "category": "paraphrase", "expect": "q6", "text": "Masz w CV cztery lata w firmie X. Czym się zajmowałeś przez ostatni rok?"},
+    {"id": "p20", "lang": "en", "category": "reordered", "expect": "q6", "text": "What was your role during the last year of your four years at company X?"},
+    {"id": "p21", "lang": "en", "category": "colloquial", "expect": "q6", "text": "Company X, four years, right? What were you actually doing there in that final year?"},
+    {"id": "n01", "lang": "en", "category": "near_miss", "expect": null, "text": "Which Python version were you on in that project?"},
+    {"id": "n02", "lang": "pl", "category": "near_miss", "expect": null, "text": "Jakich bibliotek Pythona używasz najczęściej?"},
+    {"id": "n03", "lang": "en", "category": "near_miss", "expect": null, "text": "Which LLM provider do you personally prefer, and why?"},
+    {"id": "n04", "lang": "pl", "category": "near_miss", "expect": null, "text": "Czy pracowałeś kiedyś z otwartymi modelami językowymi?"},
+    {"id": "n05", "lang": "en", "category": "near_miss", "expect": null, "text": "How much did the LLM calls cost you per month?"},
+    {"id": "n06", "lang": "en", "category": "near_miss", "expect": null, "text": "Which metrics matter most for a recommender system in general?"},
+    {"id": "n07", "lang": "pl", "category": "near_miss", "expect": null, "text": "Jak długo trwało trenowanie tego modelu?"},
+    {"id": "n08", "lang": "en", "category": "near_miss", "expect": null, "text": "How do you usually present results to your own team?"},
+    {"id": "n09", "lang": "en", "category": "near_miss", "expect": null, "text": "Do you enjoy working with stakeholders?"},
+    {"id": "n10", "lang": "pl", "category": "near_miss", "expect": null, "text": "Która chmura jest według ciebie najtańsza?"},
+    {"id": "n11", "lang": "en", "category": "near_miss", "expect": null, "text": "How did you keep the cloud bill under control?"},
+    {"id": "n12", "lang": "en", "category": "near_miss", "expect": null, "text": "Do you have any cloud certifications?"},
+    {"id": "n13", "lang": "pl", "category": "near_miss", "expect": null, "text": "Dlaczego odszedłeś z firmy X?"},
+    {"id": "n14", "lang": "en", "category": "near_miss", "expect": null, "text": "How big was the team at company X?"},
+    {"id": "n15", "lang": "pl", "category": "near_miss", "expect": null, "text": "Ile osób było w zespole w firmie X?"},
+    {"id": "n16", "lang": "en", "category": "follow_up", "expect": null, "text": "Why did you pick FastAPI over Flask there?"},
+    {"id": "n17", "lang": "pl", "category": "follow_up", "expect": null, "text": "A dlaczego akurat Postgres, a nie coś innego?"},
+    {"id": "n18", "lang": "en", "category": "follow_up", "expect": null, "text": "Looking back, what would you do differently now?"},
+    {"id": "n19", "lang": "pl", "category": "follow_up", "expect": null, "text": "Ile czasu zajęło ci naprawienie tego błędu?"},
+    {"id": "n20", "lang": "en", "category": "follow_up", "expect": null, "text": "Can you give me a concrete number for that latency?"},
+    {"id": "n21", "lang": "pl", "category": "follow_up", "expect": null, "text": "Kto jeszcze był zaangażowany w tę decyzję?"},
+    {"id": "n22", "lang": "en", "category": "follow_up", "expect": null, "text": "And how did the stakeholder react?"},
+    {"id": "n23", "lang": "en", "category": "logistics", "expect": null, "text": "Can you hear me okay?"},
+    {"id": "n24", "lang": "pl", "category": "logistics", "expect": null, "text": "Czy dobrze mnie słychać?"},
+    {"id": "n25", "lang": "en", "category": "logistics", "expect": null, "text": "Do you have any questions for us?"},
+    {"id": "n26", "lang": "pl", "category": "logistics", "expect": null, "text": "Masz jakieś pytania do nas na koniec?"},
+    {"id": "n27", "lang": "en", "category": "logistics", "expect": null, "text": "Shall we switch to English for a few minutes?"},
+    {"id": "n28", "lang": "pl", "category": "logistics", "expect": null, "text": "Jak ci minął dzień?"},
+    {"id": "n29", "lang": "en", "category": "logistics", "expect": null, "text": "Is it okay if I take notes while you talk?"},
+    {"id": "n30", "lang": "pl", "category": "logistics", "expect": null, "text": "Kiedy mógłbyś zacząć?"},
+    {"id": "n31", "lang": "en", "category": "logistics", "expect": null, "text": "What are your salary expectations?"},
+    {"id": "n32", "lang": "en", "category": "statement", "expect": null, "text": "Great, thanks, that's very clear."},
+    {"id": "n33", "lang": "pl", "category": "statement", "expect": null, "text": "Dobrze, przejdźmy dalej."}
+  ]
+}

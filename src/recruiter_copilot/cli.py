@@ -39,7 +39,14 @@ from pathlib import Path
 from . import __version__
 from . import templates as tpl
 from . import workspace as ws
-from .config import LOOPBACK_HOSTS, Settings, SettingsError, gpu_report, load_settings
+from .config import (
+    LOOPBACK_HOSTS,
+    STT_SERVE_FIELDS,
+    Settings,
+    SettingsError,
+    gpu_report,
+    load_settings,
+)
 from .intake import IntakeError, check_size, decode_text, extract_text
 from .llm import ChatError
 from .models import Languages, Profile
@@ -168,6 +175,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="D26: below this IDF cosine a candidate question shows 'Not in your pack' "
         "(default 0.36, measured by scripts/bench_info_pack.py; env INFO_PACK_MIN_CONFIDENCE)",
     )
+    p.add_argument(
+        "--keep-audio",
+        dest="keep_audio",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="keep each role's live audio as a WAV in the interview folder's audio/ (SI3/D18; "
+        "purge removes it; ~115 MB per role per hour). Default off, env KEEP_AUDIO; the "
+        "workspace home passes its value to every cockpit it opens",
+    )
+    _add_prep_profile_flag(p)
+    _add_stt_flags(p)
     _add_settings_flags(p)
 
     p = sub.add_parser("analyse", help="post-hoc: recording → transcript → report (M1/M2)")
@@ -216,6 +234,15 @@ def build_parser() -> argparse.ArgumentParser:
         "it cites, so one conflict cannot mask another (#999; default off, env "
         "ANALYSE_SECOND_PASS)",
     )
+    p.add_argument(
+        "--keep-audio",
+        dest="keep_audio",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="KEEP_AUDIO for this run, same precedence as serve (flag > env KEEP_AUDIO > config "
+        "> off; #2068). analyse never copies or deletes --audio (D18): off, it logs that the "
+        "recording was left alone",
+    )
     _add_settings_flags(p)
     _add_workspace_parsers(sub)
     return parser
@@ -231,7 +258,119 @@ def _add_prep_flags(p: argparse.ArgumentParser) -> None:
         help="unload the local model first so the draft starts from an empty prompt cache "
         "(reproducible, D23; default on, env OLLAMA_RESET_BEFORE_ANALYSE)",
     )
+    _add_prep_profile_flag(p)
     _add_settings_flags(p)
+
+
+def _add_stt_flags(p: argparse.ArgumentParser) -> None:
+    """#2048 F5: ``serve`` flags for #2063's opt-in live-STT settings — the env names in kebab
+    case, CLI > env > config > default, defaults unchanged (every one OFF until set)."""
+    g = p.add_argument_group("live STT, opt-in (#2063; each beats its env var / config)")
+    g.add_argument(
+        "--stt-context-prompt",
+        dest="stt_context_prompt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="prime a short segment's decode with the same role's previous line (default off; "
+        "env STT_CONTEXT_PROMPT)",
+    )
+    g.add_argument(
+        "--stt-context-max-chars",
+        dest="stt_context_max_chars",
+        type=int,
+        default=None,
+        help="tail of the previous line kept (default 100; env STT_CONTEXT_MAX_CHARS)",
+    )
+    g.add_argument(
+        "--stt-context-max-seconds",
+        dest="stt_context_max_seconds",
+        type=float,
+        default=None,
+        help="context only for segments shorter than this; 0 = every one (default 10; env "
+        "STT_CONTEXT_MAX_SECONDS)",
+    )
+    for role in ("interviewer", "candidate"):
+        g.add_argument(
+            f"--stt-model-{role}",
+            dest=f"stt_model_{role}",
+            default=None,
+            help=f"the {role}'s STT model; empty = --stt-model (default empty; env "
+            f"STT_MODEL_{role.upper()})",
+        )
+    g.add_argument(
+        "--stt-language-unsure-mode",
+        dest="stt_language_unsure_mode",
+        choices=["off", "sticky", "rescore"],
+        default=None,
+        help="short/unsure segments in a bilingual session (default off; env "
+        "STT_LANGUAGE_UNSURE_MODE)",
+    )
+    g.add_argument(
+        "--stt-language-unsure-seconds",
+        dest="stt_language_unsure_seconds",
+        type=float,
+        default=None,
+        help="'unsure' below this length (default 6; env STT_LANGUAGE_UNSURE_SECONDS)",
+    )
+    g.add_argument(
+        "--stt-language-unsure-prob",
+        dest="stt_language_unsure_prob",
+        type=float,
+        default=None,
+        help="'unsure' below this language vote (default 0.9; env STT_LANGUAGE_UNSURE_PROB)",
+    )
+    g.add_argument(
+        "--stt-language-sticky-override-prob",
+        dest="stt_language_sticky_override_prob",
+        type=float,
+        default=None,
+        help="sticky: a vote this high still switches (default 0.98; env "
+        "STT_LANGUAGE_STICKY_OVERRIDE_PROB)",
+    )
+    g.add_argument(
+        "--segment-merge-short-seconds",
+        dest="segment_merge_short_seconds",
+        type=float,
+        default=None,
+        help="hold a segment shorter than this to join the role's next one; 0 = off (default 0; "
+        "env SEGMENT_MERGE_SHORT_SECONDS)",
+    )
+    g.add_argument(
+        "--segment-merge-max-gap-seconds",
+        dest="segment_merge_max_gap_seconds",
+        type=float,
+        default=None,
+        help="join only when the next segment starts within this (default 1.5; env "
+        "SEGMENT_MERGE_MAX_GAP_SECONDS)",
+    )
+    g.add_argument(
+        "--segment-merge-max-wait-seconds",
+        dest="segment_merge_max_wait_seconds",
+        type=float,
+        default=None,
+        help="a held segment is released alone after this (default 8; env "
+        "SEGMENT_MERGE_MAX_WAIT_SECONDS)",
+    )
+
+
+def _add_prep_profile_flag(p: argparse.ArgumentParser) -> None:
+    """D12 amendment 11-26: interview prep's own profile (live STT / analysis keep --profile)."""
+    p.add_argument(
+        "--prep-profile",
+        dest="prep_profile",
+        choices=["local", "api"],
+        default=None,
+        help="the profile interview prep drafts with; beats PREP_PROFILE/config; default: follow "
+        "--profile. api needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment",
+    )
+    p.add_argument(
+        "--prep-thinking",
+        dest="prep_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="local prep drafts with the model's thinking (default on, env PREP_THINKING); "
+        "--no-prep-thinking sends reasoning_effort none (#2047, opt-in). The api profile ignores it",
+    )
 
 
 def _add_workspace_parsers(sub) -> None:
@@ -292,6 +431,13 @@ def _add_workspace_parsers(sub) -> None:
     )
     q.add_argument("interview_dir")
     q.add_argument("--n", type=int, default=3, help="questions to draft (default 3)")
+    q.add_argument(
+        "--send-candidate-docs",
+        dest="send_candidate_docs",
+        action="store_true",
+        help="with an api prep profile: send the CV to the provider for THIS run (SI1); without "
+        "it the CV questions are drafted on the local model",
+    )
     _add_prep_flags(q)
     q = isub.add_parser(
         "accept-tailored", help="merge the pending CV-tailored draft into session.json"
@@ -322,6 +468,8 @@ def _add_workspace_parsers(sub) -> None:
 # Settings a CLI flag may override (highest precedence, see config.load_settings).
 _CLI_OVERRIDES = (
     "profile",
+    "prep_profile",  # D12 amendment 11-26
+    "prep_thinking",  # #2047 opt-in
     "stt_model",
     "stt_device",
     "sessions_dir",
@@ -335,6 +483,8 @@ _CLI_OVERRIDES = (
     "ollama_reasoning_effort",
     "analyse_second_pass",
     "info_pack_min_confidence",  # D26
+    "keep_audio",  # #2053: serve --keep-audio/--no-keep-audio (SI3)
+    *STT_SERVE_FIELDS,  # #2048 F5: serve flags for #2063's opt-in STT settings
 )
 
 
@@ -354,6 +504,7 @@ def cmd_info(args: argparse.Namespace, settings: Settings, out) -> int:
             "stt_compute_type": settings.resolved_stt_compute_type(),
             "chat_provider": settings.chat_provider_name(),
             "data_leaves_machine": settings.data_leaves_machine(),
+            "prep_profile": settings.effective_prep_profile().value,  # D12 amendment 11-26
         },
         "gpu": gpu_report(),
     }
@@ -370,6 +521,12 @@ def cmd_info(args: argparse.Namespace, settings: Settings, out) -> int:
         f"({eff['stt_compute_type']})  chat: {eff['chat_provider']}",
         file=out,
     )
+    prep_api = (
+        f"{settings.prep_api_provider_name()} {settings.prep_api_model()}"
+        if settings.effective_prep_profile() is Profile.API
+        else f"ollama {settings.ollama_model}"
+    )
+    print(f"interview prep: {eff['prep_profile']} ({prep_api})", file=out)
     if eff["data_leaves_machine"]:
         print(
             "!! api profile: transcript and candidate documents WILL be sent to the provider "
@@ -479,8 +636,9 @@ def cmd_analyse(args: argparse.Namespace, settings: Settings, out) -> int:
 
 
 def si1_disclosure_line(settings: Settings) -> str:
-    """The api-profile SI1 line ``serve`` prints; D29 generation prints the same text (D29: the
-    setup screen shows the same disclosure as the cockpit) before any document is sent."""
+    """The api-profile SI1 line ``serve`` prints (the cockpit sends the transcript and candidate
+    documents to the runtime provider). Interview prep never prints it: a prep-only run sends no
+    transcript, so it prints exactly what THAT run sends instead (``prep_run_line``, #2048)."""
     return (
         "!! api profile: the transcript and candidate documents WILL be sent to "
         f"{settings.chat_provider_name()} (SI1 disclosure — shown in the cockpit)"
@@ -508,6 +666,12 @@ def cmd_serve(args: argparse.Namespace, settings: Settings, out) -> int:
         )
         if settings.data_leaves_machine():
             print(si1_disclosure_line(settings), file=out)
+        if settings.keep_audio:
+            print(
+                "KEEP_AUDIO on: every cockpit opened from here keeps each role's live audio in "
+                "its interview folder's audio/ (SI3; purge removes it)",
+                file=out,
+            )
         serve_workspace(settings)
         return 0
     from .server import build_replay_events, load_replay_turns, serve  # noqa: PLC0415
@@ -528,6 +692,12 @@ def cmd_serve(args: argparse.Namespace, settings: Settings, out) -> int:
         print(si1_disclosure_line(settings), file=out)
     if replay_events:
         print(f"replay demo ready: {len(replay_events)} events from {replay_path}", file=out)
+    if settings.keep_audio:
+        print(
+            f"KEEP_AUDIO on: each role's live audio is kept in {folder / 'audio'} "
+            "(SI3; purge removes it)",
+            file=out,
+        )
     serve(settings, session, replay_events, session_dir=folder)
     return 0
 
@@ -645,18 +815,50 @@ def _parse_languages(spec: str | None, assess: str | None) -> Languages | None:
     )
 
 
-def _prep_chat(settings: Settings, out):
-    """The active profile's chat model for D29 generation: SI1 line first on api; on local a
-    cold prompt cache (D23) unless ``--no-ollama-reset``."""
-    from .llm import build_chat_provider  # noqa: PLC0415
+def prep_disclosure_line(settings: Settings, sent: str) -> str:
+    """D12 amendment 11-26: what an api prep run sends, printed before the call."""
+    return (
+        f"!! interview prep: {sent} WILL be sent to {settings.prep_api_provider_name()} "
+        f"({settings.prep_api_model()}); everything else stays on this machine (SI1 disclosure)"
+    )
 
-    if settings.data_leaves_machine():
-        print(si1_disclosure_line(settings), file=out)
-    chat = build_chat_provider(settings)
+
+def prep_run_line(settings: Settings, *, cv: bool, send_docs: bool) -> tuple[bool, str]:
+    """``(use_api, line)`` for one prep run (#2048): the line says exactly what THIS run sends —
+    a prep-only run never sends a transcript, and the candidate documents go only as the CV, only
+    with ``--send-candidate-docs`` on an api prep profile. ``PROFILE`` (the cockpit's) does not
+    change what prep sends (D12 amendment 11-26)."""
+    api_run = settings.effective_prep_profile() is Profile.API
+    use_api = api_run and (send_docs or not cv)
+    if use_api:
+        sent = "the CV (with the job's requirement list)" if cv else "the job documents"
+        return True, prep_disclosure_line(settings, sent)
+    if api_run:
+        return False, (
+            f"interview prep: the CV stays on this machine — drafting on the local model "
+            f"({settings.ollama_model}), nothing leaves it (pass --send-candidate-docs to send the "
+            f"CV to {settings.prep_api_provider_name()})"
+        )
+    return False, (
+        f"interview prep: drafting on this machine ({settings.ollama_model}) — nothing leaves it"
+    )
+
+
+def _prep_chat(settings: Settings, out, *, cv: bool = False, send_docs: bool = False):
+    """The prep profile's chat model for D29 generation (D12 amendment 11-26): the run's exact
+    disclosure first (``prep_run_line``); on local a cold prompt cache (D23) unless
+    ``--no-ollama-reset``. ``cv`` = a CV run: it goes to the API only with ``send_docs``
+    (``--send-candidate-docs``), else local. Returns ``(chat, forced_local)``."""
+    from .llm import build_prep_chat_provider  # noqa: PLC0415
+
+    api_run = settings.effective_prep_profile() is Profile.API
+    use_api, line = prep_run_line(settings, cv=cv, send_docs=send_docs)
+    print(line, file=out)
+    chat = build_prep_chat_provider(settings, use_api)
     reset = getattr(chat, "reset_prompt_cache", None)
-    if settings.profile is Profile.LOCAL and settings.ollama_reset_before_analyse and reset:
+    if not use_api and settings.ollama_reset_before_analyse and reset:
         reset()
-    return chat
+    return chat, api_run and not use_api
 
 
 def _print_stats(stats, out) -> None:
@@ -716,7 +918,7 @@ def cmd_job(args: argparse.Namespace, settings: Settings, out) -> int:
                 file=out,
             )
             return 0
-        chat = _prep_chat(settings, out)
+        chat, _ = _prep_chat(settings, out)
         print(f"drafting interview prep for {job_dir.name} with {chat.name} ...", file=out)
         draft = prep.draft_job_prep(
             job_dir, chat, target_minutes=args.minutes, n_questions=args.questions
@@ -762,9 +964,18 @@ def cmd_interview(args: argparse.Namespace, settings: Settings, out) -> int:
                 file=out,
             )
             return 0
-        chat = _prep_chat(settings, out)
+        chat, forced_local = _prep_chat(settings, out, cv=True, send_docs=args.send_candidate_docs)
         print(f"drafting CV-tailored questions for {folder.name} with {chat.name} ...", file=out)
-        questions = prep.draft_cv_questions(folder, chat, n=args.n)
+        try:
+            questions = prep.draft_cv_questions(folder, chat, n=args.n)
+        except ChatError as e:
+            if not forced_local:
+                raise
+            raise ChatError(
+                f"the CV stays on this machine without --send-candidate-docs, and the local model "
+                f"is unreachable ({e}) — start the local model, or pass --send-candidate-docs to "
+                f"send the CV to {settings.prep_api_provider_name()}"
+            ) from e
         draft = prep.load_cv_draft(folder)
         for q in questions:
             flag = "  !! cv_quote not found in the CV" if q.id in draft.ungrounded else ""

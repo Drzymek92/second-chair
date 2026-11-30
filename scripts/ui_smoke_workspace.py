@@ -13,6 +13,12 @@ a synthetic offer PDF + DOCX (+ a scanned PDF that must be refused) and a synthe
     refused while served → light/dark × 1280×800/390 px screenshots → ONE SIGINT to the workspace
     app → it stops the cockpit child → checks: exit 0, no child serve, no .serve.lock left.
 
+Then the keyed-picker step (#2048 F3): a second workspace app over the same workspace, started
+with a DUMMY api key and an unreachable local model URL in ITS environment only (never this
+process's), drafting through ``serve_workspace(prep_chat_factory=…)`` stubs: the job page shows
+"Draft with", the CV hint (API picked, local model not answering, tick off) and the CV tick label;
+a job draft on the (stub) API; ONE SIGINT; the same stop checks.
+
 ``--real-model`` drafts with the configured local chat model (Ollama, qwen3:14b) — run it under
 the GPU lease board (``python -m commons.coordination.gpu run --vram 10500 --label … -- …``); the
 model is unloaded at the end so the GPU is idle again. Default = a stub chat (no model, no GPU).
@@ -28,8 +34,6 @@ import json
 import logging
 import os
 import re
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -40,7 +44,10 @@ from types import SimpleNamespace
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT / "src"))
 
-RESERVED_PORTS = {8787}
+from recruiter_copilot import procs  # noqa: E402 — after the src path is on sys.path
+
+# #2048 F3: the keyed-picker step's api key — a dummy, set in the keyed CHILD's env only
+DUMMY_KEY = "dummy-key-ui-smoke-not-real"
 FORBIDDEN_ROOTS = (
     Path.home() / "SecondChair",
     Path.home() / "Desktop" / "SecondChair",
@@ -315,21 +322,33 @@ def serve_main(args: argparse.Namespace) -> int:
         overrides={"workspace_dir": args.workspace, "port": args.port, "profile": "local"},
         env_file=PROJECT / "config" / ".env",
     )
+    if args.keyed:
+        # #2048 F3: the picker needs a key in THIS (child) environment; both providers are stubs
+        # so nothing is ever sent — the api one only labels itself like the real provider
+        make = stub_factory()
+
+        def prep_chat(use_api: bool) -> StubChat:
+            chat = make()
+            if use_api:
+                chat.model_name = "stub-api"
+                chat.name = "openai-compatible:stub-api"
+            return chat
+
+        serve_workspace(settings, prep_chat_factory=prep_chat)
+        return 0
     serve_workspace(settings, chat_factory=None if args.real_model else stub_factory())
     return 0
 
 
-def port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        return s.connect_ex(("127.0.0.1", port)) != 0
+port_free = procs.port_is_free  # #2048: the one port helper the app and the launcher share
 
 
 def pick_port(first: int = 8795) -> int:
-    for port in range(first, first + 40):
-        if port not in RESERVED_PORTS and port_free(port) and port_free(port + 1):
-            return port
-    raise RuntimeError("no free port")
+    """A free loopback port whose next one is free too (the first cockpit child goes there);
+    never a reserved port (``procs.RESERVED_PORTS``)."""
+    return procs.pick_port(
+        range(first, first + 40), port_free=lambda p: port_free(p) and port_free(p + 1)
+    )
 
 
 def check_out_dir(out: Path) -> Path:
@@ -428,7 +447,10 @@ def browser_flow(run: Run, docs: dict[str, Path], workspace: Path) -> dict:
     gen_cap = 420 if run.real else 60
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
-        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light")
+        # #2062: the text checks below are the English interface (first default = the browser's)
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800}, color_scheme="light", locale="en-US"
+        )
         page = ctx.new_page()
         run.watch(page)
         page.set_default_timeout(run.budget_ms(30))
@@ -439,9 +461,9 @@ def browser_flow(run: Run, docs: dict[str, Path], workspace: Path) -> dict:
         run.step("home_empty")
 
         page.fill("#nj-title", "Backend Developer (Python)")
-        page.fill("#nj-primary", "pl")
-        page.fill("#nj-secondary", "en")
-        page.select_option("#nj-assess", "secondary")
+        page.select_option("#nj-primary", "pl")  # #2061: dropdowns from the one language list
+        page.select_option("#nj-secondary", "en")
+        page.select_option("#nj-assess", "en")
         page.click("#new-job button[type=submit]")
         page.wait_for_url(re.compile(r"/job/backend-developer-python$"))
         expect(page.locator("#job-title")).to_have_text("Backend Developer (Python)")
@@ -657,7 +679,10 @@ def browser_flow(run: Run, docs: dict[str, Path], workspace: Path) -> dict:
         )
 
         row = page.locator("#interviews li.item").first
-        row.locator("details summary").click()
+        # the row's last <details> ("More") holds purge; the first is the documents / info pack
+        row.locator("details").filter(has=page.locator('[data-act="purge"]')).locator(
+            "summary"
+        ).click()
         row.locator('[data-act="purge"]').click()
         expect(page.locator("dialog")).to_be_visible()
         expect(page.locator("dialog .path")).to_contain_text("interviews")
@@ -678,7 +703,9 @@ def browser_flow(run: Run, docs: dict[str, Path], workspace: Path) -> dict:
         # light/dark × wide/narrow
         result["layouts"] = []
         for scheme, w, h in (("dark", 1280, 800), ("light", 390, 844), ("dark", 390, 844)):
-            c2 = browser.new_context(viewport={"width": w, "height": h}, color_scheme=scheme)
+            c2 = browser.new_context(
+                viewport={"width": w, "height": h}, color_scheme=scheme, locale="en-US"
+            )
             p2 = c2.new_page()
             run.watch(p2)
             p2.set_default_timeout(run.budget_ms(30))
@@ -709,12 +736,128 @@ def browser_flow(run: Run, docs: dict[str, Path], workspace: Path) -> dict:
     return result
 
 
+def keyed_flow(run: Run, docs: dict[str, Path], base: str) -> dict:
+    """#2048 F3: the job page served by the keyed child (dummy key, local model unreachable)."""
+    from playwright.sync_api import expect, sync_playwright  # noqa: PLC0415
+
+    result: dict = {}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True)
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800}, color_scheme="light", locale="en-US"
+        )
+        page = ctx.new_page()
+        run.watch(page)
+        page.set_default_timeout(run.budget_ms(30))
+        page.goto(base + "/job/backend-developer-python")
+        expect(page.locator("#dw-gen .draft-with")).to_be_visible()
+        if DUMMY_KEY in page.content():
+            raise RuntimeError("the api key reached the page")
+        job = page.evaluate(
+            "async () => (await fetch('/api/jobs/backend-developer-python')).json()"
+        )
+        if job["prep"]["local"]["reachable"] is not False:
+            raise RuntimeError(f"the local model should be unreachable here: {job['prep']}")
+        # the prepare form: API + a CV + no tick + no local model → the hint
+        page.check('#dw-prep input[value="api"]')
+        page.set_input_files("#iv-cv", str(docs["cv"]))
+        hint = page.locator("#dw-prep .dw-hint")
+        expect(hint).to_be_visible()
+        expect(hint).to_contain_text("local model is not reachable")
+        label = page.locator("#dw-prep .dw-send").inner_text().strip()
+        if "CV" not in label or "candidate documents" in label:
+            raise RuntimeError(f"the tick label does not say the CV goes: {label!r}")
+        hint_text = hint.inner_text()
+        run.shot(page, "keyed_cv_hint")
+        page.check("#dw-prep [data-dw-send]")
+        expect(hint).to_have_count(0)
+        ticked_line = page.locator("#si1-prep").inner_text()
+        run.shot(page, "keyed_cv_ticked", full=False)
+        # a job draft on the (stub) api provider, built by serve_workspace(prep_chat_factory=…)
+        page.check('#dw-gen input[value="api"]')
+        gen_line = page.locator("#si1-gen").inner_text()
+        page.click("#generate")
+        expect(page.locator("#gen-status")).to_contain_text(
+            re.compile("Draft ready|No draft"), timeout=run.budget_ms(60)
+        )
+        status = page.locator("#gen-status").inner_text()
+        if "No draft" in status:
+            raise RuntimeError(f"keyed generation failed: {status}")
+        draft = page.evaluate(
+            "async () => (await fetch('/api/jobs/backend-developer-python/draft')).json()"
+        )
+        run.shot(page, "keyed_draft_ready")
+        result = {
+            "hint": hint_text,  # shown before the tick; hidden once it is ticked
+            "tick_label": label,
+            "prep_line_ticked": ticked_line,
+            "gen_line_api": gen_line,
+            "draft_provider": draft["stats"].get("provider"),
+            "draft_model": draft["stats"].get("model"),
+        }
+        if result["draft_model"] != "stub-api":
+            raise RuntimeError(f"the api draft did not come from the api stub: {result}")
+        run.step("keyed_picker", **result)
+        ctx.close()
+        browser.close()
+    return result
+
+
+def start_app(
+    out: Path, workspace: Path, port: int, log_name: str, extra: list[str], env: dict | None
+) -> tuple[subprocess.Popen, object]:
+    """The workspace app as a child of this script (own session; ONE SIGINT stops it)."""
+    log = (out / log_name).open("w", encoding="utf-8")
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--_serve",
+        "--workspace",
+        str(workspace),
+        "--port",
+        str(port),
+        *extra,
+    ]
+    logger.info("workspace app: %s", " ".join(cmd))
+    proc = subprocess.Popen(  # noqa: S603 — our own script
+        cmd, cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
+    )
+    return proc, log
+
+
+def wait_started(proc: subprocess.Popen, port: int, log_path: Path) -> None:
+    if not procs.wait_listening(port, proc, 30):
+        raise RuntimeError(f"workspace app did not start (see {log_path})")
+
+
+def stop_app(proc: subprocess.Popen, log, port: int, workspace: Path) -> dict:
+    """ONE SIGINT (the app stops its cockpit children itself), bounded; then the checks."""
+    child_ports = [p for p in range(port + 1, port + 41) if not port_free(p)]
+    t_stop = time.monotonic()
+    code = procs.stop_process(
+        proc, 40, on_escalate=lambda: logger.error("workspace app ignored SIGINT for 40 s; SIGTERM")
+    )
+    log.close()
+    return {
+        "exit_code": code,
+        "seconds": round(time.monotonic() - t_stop, 1),
+        "child_ports_before": child_ports,
+        "listening_after": [p for p in [port, *child_ports] if not port_free(p)],
+        "serve_locks_left": [str(p) for p in workspace.rglob(".serve.lock")],
+    }
+
+
+def _clean(stop: dict) -> bool:
+    return stop["exit_code"] == 0 and not stop["listening_after"] and not stop["serve_locks_left"]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", default=None, help="run folder (default: a new temp folder)")
     ap.add_argument("--real-model", action="store_true", help="draft with the local model")
     ap.add_argument("--timeout-s", type=float, default=900.0)
     ap.add_argument("--_serve", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--keyed", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--workspace", help=argparse.SUPPRESS)
     ap.add_argument("--port", type=int, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -734,55 +877,45 @@ def main(argv: list[str] | None = None) -> int:
     docs = write_docs(out / "docs")
     port = pick_port()
     base = f"http://127.0.0.1:{port}"
-    server_log = (out / "server.log").open("w", encoding="utf-8")
-    cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "--_serve",
-        "--workspace",
-        str(workspace),
-        "--port",
-        str(port),
-    ] + (["--real-model"] if args.real_model else [])
-    logger.info("workspace app: %s", " ".join(cmd))
-    proc = subprocess.Popen(  # noqa: S603 — our own script
-        cmd, cwd=PROJECT, stdout=server_log, stderr=subprocess.STDOUT, start_new_session=True
+    proc, server_log = start_app(
+        out, workspace, port, "server.log", ["--real-model"] if args.real_model else [], None
     )
     summary: dict = {"out": str(out), "real_model": args.real_model, "port": port, "ok": False}
     run = Run(out, base, args.real_model, args.timeout_s)
     try:
-        deadline = time.monotonic() + 30
-        while port_free(port):
-            if proc.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"workspace app did not start (see {out / 'server.log'})")
-            time.sleep(0.2)
+        wait_started(proc, port, out / "server.log")
         summary.update(browser_flow(run, docs, workspace))
         summary["ok"] = True
     except Exception as e:  # noqa: BLE001 — record, then always stop the server
         logger.exception("smoke run failed")
         summary["error"] = f"{type(e).__name__}: {e}"
     finally:
-        child_ports = [p for p in range(port + 1, port + 41) if not port_free(p)]
-        t_stop = time.monotonic()
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)  # ONE SIGINT: the app stops its cockpit child itself
-        try:
-            code = proc.wait(timeout=40)
-        except subprocess.TimeoutExpired:
-            logger.error("workspace app ignored SIGINT for 40 s; SIGTERM")
-            proc.terminate()
-            code = proc.wait(timeout=20)
-        server_log.close()
-        locks = [str(p) for p in workspace.rglob(".serve.lock")]
-        summary["stop"] = {
-            "exit_code": code,
-            "seconds": round(time.monotonic() - t_stop, 1),
-            "child_ports_before": child_ports,
-            "listening_after": [p for p in [port, *child_ports] if not port_free(p)],
-            "serve_locks_left": locks,
-        }
+        summary["stop"] = stop_app(proc, server_log, port, workspace)
         if args.real_model:
             summary["model_unloaded"] = unload_model()
+
+    # #2048 F3: the keyed-picker step — a dummy key and an unreachable local model URL in the
+    # keyed CHILD's environment only (this process never holds a key)
+    keyed_ok = False
+    if summary["ok"] and _clean(summary["stop"]):
+        k_port = pick_port(port + 45)
+        dead = procs.pick_port(range(k_port + 50, k_port + 90))  # nothing listens there
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        env.update(OPENAI_API_KEY=DUMMY_KEY, OLLAMA_BASE_URL=f"http://127.0.0.1:{dead}/v1")
+        k_proc, k_log = start_app(out, workspace, k_port, "server_keyed.log", ["--keyed"], env)
+        try:
+            wait_started(k_proc, k_port, out / "server_keyed.log")
+            summary["keyed"] = keyed_flow(run, docs, f"http://127.0.0.1:{k_port}")
+            keyed_ok = True
+        except Exception as e:  # noqa: BLE001 — record, then always stop the server
+            logger.exception("keyed-picker step failed")
+            summary["keyed_error"] = f"{type(e).__name__}: {e}"
+        finally:
+            summary["keyed_stop"] = stop_app(k_proc, k_log, k_port, workspace)
+        keyed_ok = keyed_ok and _clean(summary["keyed_stop"])
+        if DUMMY_KEY in (out / "server_keyed.log").read_text(encoding="utf-8"):
+            summary["keyed_error"] = "the dummy key appeared in the keyed server's log"
+            keyed_ok = False
     unexpected = [
         e
         for e in run.http_errors
@@ -797,9 +930,10 @@ def main(argv: list[str] | None = None) -> int:
         unexpected_http_errors=unexpected,
         wall_s=round(time.monotonic() - run.t0, 1),
     )
-    stop = summary["stop"]
-    clean = stop["exit_code"] == 0 and not stop["listening_after"] and not stop["serve_locks_left"]
-    summary["ok"] = bool(summary["ok"] and clean and not run.console and not unexpected)
+    clean = _clean(summary["stop"])
+    summary["ok"] = bool(
+        summary["ok"] and clean and keyed_ok and not run.console and not unexpected
+    )
     (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), "utf-8")
     logger.info("summary → %s (ok=%s)", out / "summary.json", summary["ok"])
     return 0 if summary["ok"] else 1

@@ -12,8 +12,8 @@ the role needs it, an indicative language estimate.
 answered, and two candidate questions are answered from the info pack — one verbatim, one "Not in
 your pack"](docs/demo.gif)
 
-<sub>The demo is synthetic (no real person) and runs with no microphone: serve a copy of
-`examples/demo_session` (see its README), then click **Replay demo**.</sub>
+<sub>The demo is synthetic (no real person) and runs with no microphone: `cp -r
+examples/demo_session /tmp/sc_demo && second-chair serve /tmp/sc_demo`, then click **Replay demo**.</sub>
 
 Runs in one of two profiles behind a single setting:
 
@@ -32,9 +32,9 @@ decision making · every finding quotes its evidence.**
 
 > Status: **early preview (v0.0.1).** Built and working: the post-hoc pipeline (a recording becomes
 > a bilingual, speaker-tagged transcript with question proposals), the live cockpit with in-browser
-> capture, the evidence-cited post-call analysis, the workspace home with jobs and interview prep,
-> and Docker compose on CPU. The GPU compose file builds but is **untested on a GPU**. Design
-> reasoning: `design/DECISIONS.md`.
+> capture, the evidence-cited post-call analysis, the workspace home with jobs and interview prep
+> (Polish or English interface), opt-in audio keeping, and Docker compose on CPU. The GPU compose
+> file builds but is **untested on a GPU**. Design reasoning: `design/DECISIONS.md`.
 
 ## Install (from a clone)
 
@@ -235,6 +235,41 @@ Every proposal waits for your click — the app never marks a question asked by 
    timestamps, contradictions naming the source document, a score with confidence, or "not
    evidenced". Requirement coverage rolls up into a fit summary. You edit before export.
 
+## Workspace, interview prep and settings
+
+- **Interface language.** The pages (workspace home, job page, cockpit) speak **English or
+  Polish**. Pick it in **Display settings**; the first default is your browser's language and the
+  choice is stored with your other display preferences in the browser. Server messages shown on a
+  page come in the same language. Reports keep the session's report language, and the CLI stays
+  English.
+- **Session languages.** A job's primary and secondary language are picked from one dropdown list
+  of languages that both the speech-to-text and the analyser handle well (Polish, English, German,
+  Czech, Slovak, Ukrainian, Romanian, Hungarian, Spanish, French, Italian, Portuguese, Dutch).
+  Each question can carry an **ask-in language**, set in the prep editor: the cockpit shows that
+  wording first.
+- **Info pack per job.** A job can hold its own info pack (`jobs/<job>/job_info.md`: company and
+  role answers, never candidate data). Each new interview gets a copy in `docs/job_info.md`, and
+  you can refresh it from the job. An interview can also take the candidate's cover letter and a
+  previous-conversation summary next to the CV.
+- **Prep profile (`PREP_PROFILE`).** Interview prep (drafting requirements, questions and a plan
+  from the offer) can run on its own profile, while live speech-to-text and the analysis keep
+  `PROFILE`. Empty follows `PROFILE`; `--prep-profile local|api` wins. On an `api` prep run the job
+  documents go to the provider, but the **CV is sent only when you tick "Send the candidate's CV
+  to …"** for that run on the job page (or pass `--send-candidate-docs`); otherwise CV-based
+  questions are drafted on the local model. `PREP_CHAT_MODEL` picks the API model.
+- **`PREP_THINKING`.** Local prep drafts with the model's thinking on (default). `PREP_THINKING=off`
+  (or `--no-prep-thinking`) is an opt-in speed setting: drafts come back faster, but more closed
+  questions slip in, so check them.
+- **Opt-in live speech-to-text settings.** All off by default; at the defaults the decode is
+  unchanged. They help with short segments in a bilingual call: `STT_CONTEXT_PROMPT=1` primes a
+  short segment with the tail of the same speaker's previous line; `STT_MODEL_INTERVIEWER` /
+  `STT_MODEL_CANDIDATE` load a different model per role; `STT_LANGUAGE_UNSURE_MODE=sticky|rescore`
+  handles a short or unsure language vote; `SEGMENT_MERGE_SHORT_SECONDS` holds a very short
+  segment to join the same speaker's next one (adds up to `SEGMENT_MERGE_MAX_WAIT_SECONDS` of
+  latency). Each has a matching `second-chair serve --stt-…` / `--segment-merge-…` flag; see
+  `config/.env.example`. `scripts/eval_live_stt.py` measures live transcript quality against kept
+  audio and writes numbers only.
+
 ## Server host (loopback only, D14)
 
 The cockpit binds loopback only. Set the bind host with **`RECRUITER_COPILOT_HOST`** (default
@@ -310,6 +345,13 @@ every OS and browser.
 ## Privacy & compliance
 
 Audio is discarded after transcription unless you keep it. `second-chair purge <session>`
-deletes a candidate's data. Recording cannot start before the consent record is filled. The tool
+deletes a candidate's data.
+
+To keep a live call's audio (SI3/D18), start the cockpit with `second-chair serve <interview> --keep-audio`
+or set `KEEP_AUDIO=1` (the flag wins; the workspace home passes its value to every cockpit it opens).
+Each role is then saved as it arrives to `<interview>/audio/<role>_<start-UTC>.wav` (16 kHz mono
+16-bit; a second capture adds new files), the cockpit shows "Audio is being kept in this interview's
+folder", and `purge` removes the folder with the rest. Off by default. Disk: ~32 KB/s per role, about
+115 MB per role per hour. Recording cannot start before the consent record is filled. The tool
 never ranks or rejects; it is built as human-in-the-loop support with the EU AI Act's treatment of
 recruitment AI in mind.
