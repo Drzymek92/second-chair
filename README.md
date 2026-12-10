@@ -22,6 +22,11 @@ Runs in one of two profiles behind a single setting:
 | `local` | faster-whisper on your GPU (or CPU) | Ollama | no keys, no data leaves the machine |
 | `api` | any OpenAI-compatible transcription endpoint | OpenAI-compatible or Anthropic | an API key; the egress is shown on screen and in the report |
 
+`PROFILE` is the short form of the **run mode** (D31): *Local only* (the default), *Cloud only*,
+or *Mix*, where each feature (prep, the Polish wording review, analysis, the answer matcher, live
+and recording transcription) runs on this machine or in the cloud on its own — see
+[Settings](#settings).
+
 Design principles, in order: **local by default · consent-gated recording · decision support, never
 decision making · every finding quotes its evidence.**
 
@@ -32,9 +37,11 @@ decision making · every finding quotes its evidence.**
 
 > Status: **early preview (v0.0.1).** Built and working: the post-hoc pipeline (a recording becomes
 > a bilingual, speaker-tagged transcript with question proposals), the live cockpit with in-browser
-> capture, the evidence-cited post-call analysis, the workspace home with jobs and interview prep
-> (Polish or English interface), opt-in audio keeping, and Docker compose on CPU. The GPU compose
-> file builds but is **untested on a GPU**. Design reasoning: `design/DECISIONS.md`.
+> capture, the evidence-cited post-call analysis, the workspace (jobs, interviews, candidates,
+> templates) with interview prep (Polish or English interface, a Polish wording review), a
+> Settings page with per-feature run modes and API keys, opt-in audio keeping, and Docker compose
+> on CPU. The GPU compose file builds but is **untested on a GPU**. Design reasoning:
+> `design/DECISIONS.md`.
 
 ## Install (from a clone)
 
@@ -60,9 +67,11 @@ pip install -e ".[local]"
 copy config\.env.example config\.env
 ```
 
-**`PROFILE=local` (recommended with an NVIDIA GPU):** install [Ollama](https://ollama.com) and pull
-the analyser model once: `ollama pull qwen3:14b` (the default, ~9.3 GB; `OLLAMA_MODEL=llama3.1:8b`
-is the measured lighter fallback). No key, nothing leaves the machine. On Windows the GPU
+**`PROFILE=local` (recommended with an NVIDIA GPU):** install [Ollama](https://ollama.com) and
+build the analyser model once: `ollama pull qwen3:14b && ollama create qwen3-16k:14b -f
+docker/ollama/qwen3-16k.Modelfile` (the default `qwen3-16k:14b` is `qwen3:14b` with a 16384-token
+window baked in, ~11 GB loaded — see "Models" under Docker below; `OLLAMA_MODEL=llama3.1:8b` is the
+measured lighter fallback). No key, nothing leaves the machine. On Windows the GPU
 speech-to-text also needs the CUDA 12 cuBLAS + cuDNN 9 runtime DLLs on `PATH` (see the
 faster-whisper README); without them set `STT_DEVICE=cpu` and `STT_MODEL=small`.
 
@@ -109,7 +118,8 @@ an Ollama you already run on the host (port 11434) is left alone. CPU is the def
 ```bash
 mkdir -p workspace                                  # your jobs, interviews and reports (host folder)
 docker compose up -d --build                        # build the image, start both containers
-docker compose exec ollama ollama pull qwen3:14b    # the analyser model (D23), once — kept in a volume
+docker compose exec ollama ollama pull qwen3:14b    # the analyser's base model, once — kept in a volume
+docker compose exec ollama ollama create qwen3-16k:14b -f /modelfiles/qwen3-16k.Modelfile  # the analyser (D23)
 # open http://127.0.0.1:8765/  → workspace home; "Open cockpit" opens http://127.0.0.1:8766/ …
 docker compose exec app second-chair analyse /workspace/<path-to-interview> --audio /workspace/call.wav
 docker compose down                                 # clean stop (see below)
@@ -122,8 +132,15 @@ docker compose down                                 # clean stop (see below)
   Because the files are on the host, `second-chair purge` (or deleting the folder) really deletes
   them (D18). Ollama models and the speech-model cache are named volumes (`ollama-models`,
   `whisper-cache`); `docker compose down` keeps them, `down -v` deletes them.
-- **Models.** `OLLAMA_MODEL` picks the analyser (default `qwen3:14b`, ~9.3 GB; pull it once as
-  above). On a small CPU box, `OLLAMA_MODEL=llama3.1:8b` is the measured lighter fallback.
+- **Models.** `OLLAMA_MODEL` picks the analyser (default `qwen3-16k:14b`: `qwen3:14b` with a
+  16384-token window baked in, ~11 GB loaded). Ollama's OpenAI endpoint ignores a per-request
+  window, and stock `qwen3:14b` loads at 4096 tokens — too small for a real call's analysis
+  prompts — so the model is BUILT once from the repo's `docker/ollama/qwen3-16k.Modelfile`
+  (`FROM qwen3:14b` + `PARAMETER num_ctx 16384`), as above; compose mounts `docker/ollama/`
+  read-only at `/modelfiles` in the Ollama container. Without Docker:
+  `ollama pull qwen3:14b && ollama create qwen3-16k:14b -f docker/ollama/qwen3-16k.Modelfile`.
+  When the configured model is missing, `second-chair info` and `analyse` print the one line that
+  builds (or pulls) it. On a small CPU box, `OLLAMA_MODEL=llama3.1:8b` is the measured lighter fallback.
   `llama3.2:3b` (~2 GB) is enough to check the plumbing but finds nothing useful (recall 0). The
   CPU file decodes speech with Whisper `small` (`STT_MODEL` changes it); it downloads on the first
   `analyse` or live capture.
@@ -221,7 +238,10 @@ Every proposal waits for your click — the app never marks a question asked by 
    question tracker, and proposals like "you just asked Q3" that you confirm with one click.
    "Save answer" pins the transcript span to the question — from its asked-mark to the next
    question's asked-mark (or to now while it is the latest one); "Save up to…" lets you pick the
-   answer's last line in the transcript by mouse or keyboard instead.
+   answer's last line in the transcript by mouse or keyboard instead. A late click does not cut
+   the answer short: the window starts at the interviewer line the matcher matches to the question,
+   searched back up to `ANSWER_ANCHOR_LOOKBACK_SECONDS` (default 120) from the click — no matched
+   line, the click itself.
    When the *candidate* asks a question — about benefits, salary, remote work — and the bundle
    has an info pack (`docs/job_info.md`, D26), the cockpit shows the matching `##` section of your
    pack word for word, or "Not in your pack". Nothing is generated and nothing changes until you
@@ -234,8 +254,48 @@ Every proposal waits for your click — the app never marks a question asked by 
    produces the report from it: per question a summary, verbatim quotes with
    timestamps, contradictions naming the source document, a score with confidence, or "not
    evidenced". Requirement coverage rolls up into a fit summary. You edit before export.
+   `--derive-unsaved` (`DERIVE_UNSAVED_SPANS`) also reads an asked question you never saved from
+   the window a save would have pinned; a question you never marked asked also gets one when
+   its matched interviewer line scores at least `--unmarked-span-min-confidence` /
+   `UNMARKED_SPAN_MIN_CONFIDENCE` (default `0.85`, never below `MATCHER_MIN_CONFIDENCE`), as if you
+   had clicked it there — only in a session with asked-marks. `off` turns that back off (only
+   marked questions get a window).
 
-## Workspace, interview prep and settings
+## Moving around the workspace
+
+One top bar on every workspace page: **Jobs & interview packages** (`/`), **Interviews** (`/interviews` —
+every interview across jobs, newest first, with its state: prepared / consent recorded / captured /
+analysed), **Candidates & reports** (`/candidates` — each candidate's interviews and reports across
+jobs, grouped by name), **Templates** (`/templates`) and **Settings**. The job page shows breadcrumbs
+(Workspace › Job › Interview); a cockpit opened from the workspace links back to its job and the
+workspace (one started by hand with `second-chair serve <folder>` shows no link).
+
+- **Rename.** **Rename…** on an interview row (the job page under "More", the Interviews page, or
+  the workspace home) changes the candidate's name and the interview folder (date kept). It is
+  refused while a cockpit has the interview open or when the new folder name is taken, and the
+  consent record is left exactly as it was recorded. From the command line:
+  `second-chair interview rename <job-slug> <interview-folder-name> --candidate "New Name"` (the
+  same function, the same refusals).
+- **One home per workspace folder.** The running home leaves a run file,
+  `.second-chair-home.json` (0600), in the workspace folder. `second-chair serve` (no folder) on a
+  workspace whose run file names a live home refuses with one line naming its URL — open that
+  instead of starting a second server; a stale run file (the process is gone) still starts. A
+  shortcut or script of your own can read the same file to reopen the running home. The
+  Interviews page lists the cockpits the home opened with **Open** / **Stop** (Stop frees their
+  GPU memory).
+- **Housekeeping.** The Interviews page lists abandoned interviews (under 5 transcript lines, no
+  report, no kept audio, no running cockpit, at least a day old), each with **Delete…** — a
+  confirm, then the same purge as `second-chair purge`; nothing is deleted on its own. The two
+  numbers are `ABANDONED_MAX_LINES` (default 5) and `ABANDONED_AFTER_DAYS` (default 1) in the
+  environment or `config/.env`.
+- **Consent.** The start-interview form's "Who informed the candidate" starts with the
+  interviewer name from Settings; you can change it before the consent is recorded.
+- **Question-type mix.** Question drafting on the job page takes a mix of question types
+  (experience, technical, knowledge, behavioural). From the command line: `second-chair job generate <job-slug>
+  --kind-ratio experience=40,technical=25,knowledge=20,behavioural=15` (whole percents adding up
+  to 100, the web form's rule; a bad value is refused before any model call).
+
+## Interview prep and languages
 
 - **Interface language.** The pages (workspace home, job page, cockpit) speak **English or
   Polish**. Pick it in **Display settings**; the first default is your browser's language and the
@@ -251,12 +311,13 @@ Every proposal waits for your click — the app never marks a question asked by 
   role answers, never candidate data). Each new interview gets a copy in `docs/job_info.md`, and
   you can refresh it from the job. An interview can also take the candidate's cover letter and a
   previous-conversation summary next to the CV.
-- **Prep profile (`PREP_PROFILE`).** Interview prep (drafting requirements, questions and a plan
-  from the offer) can run on its own profile, while live speech-to-text and the analysis keep
-  `PROFILE`. Empty follows `PROFILE`; `--prep-profile local|api` wins. On an `api` prep run the job
-  documents go to the provider, but the **CV is sent only when you tick "Send the candidate's CV
-  to …"** for that run on the job page (or pass `--send-candidate-docs`); otherwise CV-based
-  questions are drafted on the local model. `PREP_CHAT_MODEL` picks the API model.
+- **Prep in the cloud.** Interview prep (drafting requirements, questions and a plan from the
+  offer) can run in the cloud while live speech-to-text and the analysis stay on this machine:
+  the *Mix* run mode with prep's row set to cloud (see [Settings](#settings)); the older
+  `PREP_PROFILE=api` / `--prep-profile api` means the same. On a cloud prep run the job documents
+  go to the provider, but the **CV is sent only when you tick "Send the candidate's CV to …"** for
+  that run on the job page (or pass `--send-candidate-docs`); otherwise CV-based questions are
+  drafted on the local model. Prep's cloud model is its row's model, else `PREP_CHAT_MODEL`.
 - **`PREP_THINKING`.** Local prep drafts with the model's thinking on (default). `PREP_THINKING=off`
   (or `--no-prep-thinking`) is an opt-in speed setting: drafts come back faster, but more closed
   questions slip in, so check them.
@@ -269,6 +330,76 @@ Every proposal waits for your click — the app never marks a question asked by 
   latency). Each has a matching `second-chair serve --stt-…` / `--segment-merge-…` flag; see
   `config/.env.example`. `scripts/eval_live_stt.py` measures live transcript quality against kept
   audio and writes numbers only.
+
+## Settings
+
+The workspace home and every job page link to **Settings** (`/settings`, D30). It holds:
+
+- **API keys** (Anthropic, OpenAI) — only needed for the features you set to run in the cloud.
+  A key you type there is kept **in the workspace's memory only** and is gone when it stops.
+  Tick **Remember on this machine** to save it in `~/.config/second-chair/keys.json` (folder
+  0700, file 0600, readable by you only); **Forget** removes it from memory and from disk. A key
+  in the environment (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, or `config/.env`) always wins: the
+  page then says "set by the environment" and cannot change it. The page and its API never show
+  a key back — only whether one is set and where it is kept. Cockpits opened from the workspace
+  get the key through their environment, never their command line. Adding a key **switches
+  nothing** and sends nothing: *Local only* stays the default and works without any key. The
+  base URL stays in the environment / `config/.env` only.
+- **Interviewer name** (pre-fills "Who informed the candidate" in the consent record), **default
+  session languages** (the New job form starts with them) and **Keep audio** (the `KEEP_AUDIO`
+  default for cockpits opened from the workspace). They are saved in
+  `~/.config/second-chair/settings.json` and sit between the environment and `config/.env`:
+  command line > environment > Settings page > `config/.env` > defaults. A value set on the
+  command line or in the environment is shown as such and locked.
+- **Interface language** — the same choice as the Display menu (kept in your browser).
+- **Polish questions** — how drafted Polish questions address the candidate: **formal**
+  (the default: Pan / Pani, "Proszę opowiedzieć…") or **informal** (ty, "Opowiedz…"); both
+  prefer gender-neutral phrasing ("udało się", "trzeba było") and never write slash forms such as
+  "opisał/a". **Review the Polish wording** (on by default): after a valid draft one more model
+  call rewrites only the Polish wording (register, gender-neutral forms, terms) and keeps every
+  question's id and type; a reply that changes them is not used, the draft keeps its own wording
+  and the editor says so. It runs on the "Polish wording review" row below (default: prep's own
+  model on this machine); CV questions reach a cloud row only with the per-run candidate-documents
+  tick, otherwise they are reviewed on this machine. A short, editable term list
+  (`src/recruiter_copilot/pl_terms.json`, e.g. ticket → zgłoszenie) goes into the prompts, and any
+  hit left in a Polish wording is a draft note — the text is never rewritten in code. Command line
+  / environment (shown locked): `--pl-register formal|informal` / `PREP_PL_REGISTER`,
+  `PREP_PL_REVIEW=on|off`; `PREP_PL_REVIEW_THINKING=on|off` / `--no-pl-review-thinking` (default
+  on) runs the local review call without the model's thinking while the draft keeps it.
+- **How it runs** (D31) — the run mode and one table, one row per feature (interview prep, the
+  Polish wording review, post-call analysis, the llm/hybrid answer matcher, live transcription,
+  recording transcription):
+  - **Local only** (the default): every row runs on this machine; the cloud choices are off.
+  - **Cloud only**: every row runs on the cloud provider.
+  - **Mix**: you choose each row's place (this machine / cloud) and its model.
+  - Models: local chat models are read from your Ollama (`/api/tags` + `/api/show`: size and the
+    baked context window); local transcription offers the faster-whisper sizes; cloud models come
+    from a configured list per provider (`anthropic:<model>` / `openai:<model>`) plus "Other
+    model…" — no request is made to a provider to list them. The page warns when a local model
+    will not fit the free GPU memory (or the free memory is unknown), when the analysis model reads
+    fewer than 16384 tokens, and when prep, the Polish review or the matcher would load a second
+    large model next to the analysis one.
+  - A cloud row needs a usable key: a chat row an Anthropic or OpenAI key; a transcription row an
+    OpenAI-compatible key (Anthropic has no transcription endpoint — the page says so when only an
+    Anthropic key is set). Without one the save is refused with the reason; nothing is ever moved
+    to this machine or the cloud silently.
+  - The page's warning line names exactly which features run in the cloud; with live
+    transcription in the cloud the cockpit shows a persistent "audio leaves this machine" banner.
+    Every report and every draft records each feature's place, provider and model.
+  - Candidate documents (CV, cover letter, previous summary) reach a cloud feature only with the
+    per-run tick: the job page's tick for prep; for a cloud analysis the cockpit's tick on the
+    `analyse` command, or `second-chair analyse <bundle> --send-candidate-docs`. Without it the
+    analysis reads the transcript only and the report says the documents were not sent.
+  - The same from the command line / environment (shown locked on the page):
+    `--mode local|mix|cloud` / `SECOND_CHAIR_MODE`; `--feature-backend analysis=cloud` /
+    `SECOND_CHAIR_BACKEND_ANALYSIS=cloud`; `--feature-model analysis.cloud=openai:gpt-4o` /
+    `SECOND_CHAIR_CLOUD_MODEL_ANALYSIS=…` / `SECOND_CHAIR_LOCAL_MODEL_<FEATURE>=…`. `PROFILE=api`
+    still means Cloud only, and `PROFILE=local` + `PREP_PROFILE=api` means Mix with prep (and its
+    Polish review) in the cloud. Saved in `settings.json` (schema 2; a schema-1 file is read as is).
+
+`SECOND_CHAIR_CONFIG_DIR` (process environment only) moves that folder; it must not be inside
+the workspace. Saving from another site is refused: a change must come from the Settings page
+itself (same origin, D14).
 
 ## Server host (loopback only, D14)
 

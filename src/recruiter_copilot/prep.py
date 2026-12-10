@@ -47,6 +47,15 @@ prompts do not ask the model for it.
 applies — then the interview's CV questions); ``accept_prepared`` validates the whole edited set as
 one and splits it: job questions → ``job.json`` (only when drafted or edited in this pass), every
 question + the plan → the interview's ``session.json``. CV questions never become job questions.
+
+#2373 (W4a): every question has a ``kind`` (experience | technical | knowledge | behavioural).
+The recruiter sets the type mix in percent per run (``DEFAULT_KIND_RATIO`` 40/25/20/15); the
+job-prep prompt asks for ``kind_counts`` (largest remainder) with per-type rules (only
+"experience" must be past-behaviour); a MODEL job draft must give every question a kind and stay
+within ±``KIND_TOLERANCE`` of the counts (``kind_mix_errors``, else the usual repair call). CV
+questions get a kind too (prompted; missing → "experience") but do NOT count toward the ratio:
+the ratio shapes the job's shared bank, CV questions are a fixed per-candidate add-on drafted
+claim by claim. Edits and accepts take any mix (a missing kind reads as the default).
 """
 
 from __future__ import annotations
@@ -55,18 +64,24 @@ import copy
 import json
 import logging
 import math
+import os
 import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
 from . import languages, ui_i18n
 from .analysis import _extract_json, strip_think_blocks
-from .llm import TRUNCATION_CONTEXT_MARGIN_TOKENS
+from .config import route_backend
+from .intake import MAX_PROFILE_CHARS, CvProfile
+from .llm import TRUNCATION_CONTEXT_MARGIN_TOKENS, ChatError
 from .models import (
+    DEFAULT_QUESTION_KIND,
+    QUESTION_KINDS,
     InterviewPlan,
     JobSpec,
     Languages,
@@ -94,6 +109,16 @@ PLAN_SECTIONS = ("intro", "experience", "technical", LANGUAGE_CHECK, "candidate 
 CV_SECTION = "experience"  # where accepted CV-tailored questions go in an existing plan
 
 MAX_WEIGHT = 3.0
+# #2373 (W4a): the default question-type mix in percent (user decision 12-01), set per run on the
+# generate / prepare forms; a model draft's kind counts must be within ``KIND_TOLERANCE`` of the
+# counts this ratio gives (``kind_counts``).
+DEFAULT_KIND_RATIO: dict[str, int] = {
+    "experience": 40,
+    "technical": 25,
+    "knowledge": 20,
+    "behavioural": 15,
+}
+KIND_TOLERANCE = 1
 DEFAULT_TARGET_MINUTES = 45
 DEFAULT_N_QUESTIONS = 8
 DEFAULT_N_CV_QUESTIONS = 3
@@ -109,6 +134,18 @@ MAX_ECHOED_REPLY_CHARS = 8_000
 # these floors (the validator always reads the FULL offer/CV, so grounding is unaffected).
 MIN_ECHOED_REPLY_CHARS = 1_500
 MIN_DOC_CHARS = 2_000
+
+# W4b (#2374): the editable Polish term list (calque → the usual term), next to this module.
+PL_TERMS_FILE = Path(__file__).with_name("pl_terms.json")
+DEFAULT_PL_REGISTER = "formal"  # user decision 12-01 (Settings.pl_register)
+# The PL review pass (the ``pl_wording`` row): one call, no repair; a reply that does not keep
+# the same ids, count and kinds falls back to the unreviewed draft with a note.
+PL_REVIEW_MAX_TOKENS = 3_000
+PL_REVIEW_SYSTEM = (
+    "You edit the Polish wording of interview questions a recruiter reads aloud. You change "
+    "wording only — never what a question asks. Never judge, score or rank any candidate. Reply "
+    "with ONE JSON object and nothing else."
+)
 
 # #2061: the one list of supported languages lives in ``languages`` (English names here).
 LANGUAGE_NAMES = languages.LANGUAGE_NAMES
@@ -145,6 +182,10 @@ class PrepStats:
 
     model: str = ""
     provider: str = ""
+    # W3b: the route record — ``feature`` (``prep``) and ``backend`` (``local`` = this machine,
+    # ``cloud`` = sent to ``provider``; ``""`` = a provider this code does not know, e.g. a stub)
+    feature: str = "prep"
+    backend: str = ""
     calls: int = 0
     first_try_valid: bool = False
     repair_used: bool = False
@@ -159,6 +200,30 @@ class PrepStats:
     repair_cuts: list[str] = field(default_factory=list)
     added_nice: list[str] = field(default_factory=list)  # ids added from offer nice-to-haves
     linked_questions: list[str] = field(default_factory=list)  # "q6 → r2" links made in code
+    placed_questions: list[str] = field(default_factory=list)  # W4b: "q3 → technical" in code
+
+
+@dataclass
+class PlReview:
+    """W4b (#2374): the PL review pass's record on a draft (no candidate data, never a key).
+    ``ran`` = the call was made; ``fell_back`` = its reply was not used (``note`` says why: the
+    draft keeps the unreviewed Polish); ``skipped`` = why it did not run (``off`` |
+    ``no_polish``); ``changed`` = ids whose Polish wording the pass rewrote. ``backend`` / ``provider``
+    / ``model`` = the ``pl_wording`` route it ran on (``local`` = this machine)."""
+
+    ran: bool = False
+    fell_back: bool = False
+    skipped: str = ""
+    note: str = ""
+    feature: str = "pl_wording"
+    backend: str = ""
+    provider: str = ""
+    model: str = ""
+    wall_seconds: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reviewed: int = 0  # how many Polish wordings were sent
+    changed: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -182,6 +247,15 @@ class PrepDraft:
     # #2067: drafted by "regenerate job questions" on a job that has a bank — Accept REPLACES the
     # bank's requirements, questions and plan instead of appending (False: the D29 merge rule)
     replaces_bank: bool = False
+    # #2373: the type mix this draft was asked for — ``kind_ratio`` in percent (the form's four
+    # inputs) and ``kind_counts`` the question counts the prompt asked for (``kind_counts`` of the
+    # ratio and n_questions). Empty = a draft older than #2373 (or an edited one built in code).
+    kind_ratio: dict[str, int] = field(default_factory=dict)
+    kind_counts: dict[str, int] = field(default_factory=dict)
+    # W4b (#2374): the Polish register the draft was asked for ("" = no Polish, or older than
+    # W4b) and the PL review pass's record.
+    pl_register: str = ""
+    pl_review: PlReview = field(default_factory=PlReview)
 
 
 @dataclass
@@ -196,6 +270,9 @@ class CvDraft:
     created_at: str = ""
     status: str = "pending"
     stats: PrepStats = field(default_factory=PrepStats)
+    pl_register: str = ""  # W4b, as on PrepDraft
+    pl_review: PlReview = field(default_factory=PlReview)
+    warnings: list[str] = field(default_factory=list)  # W4b: term-list hits, review fallback
 
 
 @dataclass
@@ -207,6 +284,7 @@ class PrepValidation:
     ungrounded: list[str] = field(default_factory=list)
     rescaled: bool = False
     cv_quotes: dict[str, str] = field(default_factory=dict)
+    placed: list[str] = field(default_factory=list)  # W4b: "q3 → technical" placed in code
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────────────────────
@@ -325,6 +403,84 @@ def _cap(text: str, limit: int, what: str) -> str:
     return text[:limit] + "\n[… cut for length]"
 
 
+# ── question types and the type mix (#2373, W4a) ──────────────────────────────────────────
+
+
+_KIND_LIST = ", ".join(QUESTION_KINDS)
+_KIND_ALIASES = {"behavioral": "behavioural"}  # the US spelling a model may write
+
+
+def kind_ratio_errors(raw: object) -> list[str]:
+    """Problems with a type mix from a form or the CLI: an object with a whole-number share from
+    0 to 100 for each of ``QUESTION_KINDS`` (no other key) that add up to 100. ``[]`` = valid."""
+    if not isinstance(raw, dict) or set(raw) != set(QUESTION_KINDS):
+        return [f"kind_ratio must give a share for each of {_KIND_LIST}"]
+    errors = [
+        f"kind_ratio.{k} must be a whole number from 0 to 100"
+        for k in QUESTION_KINDS
+        if not _is_number(raw[k]) or int(raw[k]) != raw[k] or not 0 <= raw[k] <= 100
+    ]
+    if not errors:
+        total = sum(int(raw[k]) for k in QUESTION_KINDS)
+        if total != 100:
+            errors.append(f"kind_ratio must add up to 100, got {total}")
+    return errors
+
+
+def kind_ratio(raw: object = None) -> dict[str, int]:
+    """A checked type mix in ``QUESTION_KINDS`` order; ``None`` = ``DEFAULT_KIND_RATIO``. Raises
+    ``PrepError`` with ``kind_ratio_errors`` when it is not valid."""
+    if raw is None:
+        return dict(DEFAULT_KIND_RATIO)
+    errors = kind_ratio_errors(raw)
+    if errors:
+        raise PrepError(errors)
+    assert isinstance(raw, dict)
+    return {k: int(raw[k]) for k in QUESTION_KINDS}
+
+
+def kind_counts(ratio: dict[str, int], n: int) -> dict[str, int]:
+    """Question counts per type for ``n`` questions: the largest-remainder (Hamilton) rounding of
+    ``n × share / 100``, so they always sum to ``n``; a remainder tie goes to the earlier type in
+    ``QUESTION_KINDS`` order; a 0 % type always gets 0. 8 at 40/25/20/15 → 3/2/2/1."""
+    raw = [ratio.get(k, 0) * n / 100 for k in QUESTION_KINDS]
+    out = [math.floor(r) for r in raw]
+    left = n - sum(out)
+    order = sorted(range(len(raw)), key=lambda i: (-(raw[i] - out[i]), i))
+    for i in order[:left]:
+        out[i] += 1
+    return dict(zip(QUESTION_KINDS, out))
+
+
+def _kind_list(counts: dict[str, int]) -> str:
+    return ", ".join(f"{k} {counts.get(k, 0)}" for k in QUESTION_KINDS)
+
+
+def count_kinds(questions: list[Question]) -> dict[str, int]:
+    """How many questions of each type (an unknown ``kind`` counts as the default)."""
+    got = dict.fromkeys(QUESTION_KINDS, 0)
+    for q in questions:
+        got[q.kind_or_default()] += 1
+    return got
+
+
+def kind_mix_errors(
+    questions: list[Question], ratio: dict[str, int], tolerance: int = KIND_TOLERANCE
+) -> list[str]:
+    """MODEL drafts only (the recruiter may arrange an edit as they like): every type's count
+    must be within ``tolerance`` of ``kind_counts(ratio, len(questions))``. The ratio is applied
+    to the number of questions the draft HAS (the prompt asks for n; n itself has never been a
+    validator rule), so a draft one question short is judged on its mix, not its length."""
+    want = kind_counts(ratio, len(questions))
+    got = count_kinds(questions)
+    if all(abs(got[k] - want[k]) <= tolerance for k in QUESTION_KINDS):
+        return []
+    return [
+        f"questions: kind counts {_kind_list(got)} are not within ±{tolerance} of the requested "
+        f"{_kind_list(want)}"
+    ]
+
+
 # ── validation (deterministic) ──────────────────────────────────────────────────────────────
 
 
@@ -378,12 +534,17 @@ def _parse_requirements(
     return out, ungrounded
 
 
-def parse_question(q: object, where: str, languages: list[str], errors: list[str]) -> Question:
+def parse_question(
+    q: object, where: str, languages: list[str], errors: list[str], *, require_kind: bool = False
+) -> Question:
     """One question object → ``Question`` under the validator's field rules (D29).
 
     Problems are APPENDED to ``errors`` (machine form, ``questions[i] (id): …``) instead of raised,
     so a caller can collect every reason before refusing; the returned question is then partial.
-    Used by ``validate_prep`` / the CV-draft validator and by the workspace app's CV accept."""
+    Used by ``validate_prep`` / the CV-draft validator and by the workspace app's CV accept.
+
+    #2373: ``kind`` must be one of ``QUESTION_KINDS`` when given; absent/empty = the default
+    (an older file or an edit without it) unless ``require_kind`` (a model's job draft)."""
     if not isinstance(q, dict):
         errors.append(f"{where}: must be an object")
         return Question(id="", text={})
@@ -416,7 +577,23 @@ def parse_question(q: object, where: str, languages: list[str], errors: list[str
         requirement_ids=_str_list(q.get("requirement_ids"), f"{label}.requirement_ids", errors),
         assesses_language=assesses,
         ask_language=_parse_ask_language(q.get("ask_language"), label, languages, errors),
+        kind=_parse_kind(q.get("kind"), label, errors, require_kind),
     )
+
+
+def _parse_kind(raw: object, label: str, errors: list[str], required: bool) -> str:
+    """Optional ``kind`` (#2373): one of ``QUESTION_KINDS`` (case/space tolerant, "behavioral"
+    read as "behavioural"); absent/empty → ``DEFAULT_QUESTION_KIND``, an error when ``required``."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if required:
+            errors.append(f"{label}: question kind is missing — use one of {_KIND_LIST}")
+        return DEFAULT_QUESTION_KIND
+    code = raw.strip().casefold() if isinstance(raw, str) else ""
+    code = _KIND_ALIASES.get(code, code)
+    if code not in QUESTION_KINDS:
+        errors.append(f"{label}: question kind {raw!r} is not one of {_KIND_LIST}")
+        return DEFAULT_QUESTION_KIND
+    return code
 
 
 def _parse_ask_language(raw: object, label: str, languages: list[str], errors: list[str]) -> str:
@@ -457,6 +634,8 @@ def check_questions(
                 errors.append(f"{label}: no wording in session language {lang!r}")
         if languages and q.ask_language and q.ask_language not in languages:
             errors.append(f"{label}: ask_language {q.ask_language!r} is not a session language")
+        if q.kind not in QUESTION_KINDS:  # #2373
+            errors.append(f"{label}: question kind {q.kind!r} is not one of {_KIND_LIST}")
         for rid in q.requirement_ids:
             if rid not in requirement_ids:
                 errors.append(f"{label}: requirement id {rid!r} does not resolve")
@@ -537,6 +716,69 @@ def _parse_plan(
     return InterviewPlan(sections=sections, target_minutes=target_minutes), rescaled
 
 
+# W4b carry-over (#2374): the plan's sections are not the question types — there is no
+# "knowledge" or "behavioural" section, so a model draft may leave those questions out of every
+# section (measured 12-07: q3/q6, both knowledge, on mixed_support and the 12-01 offer). The type's
+# natural home; "language check" only for a question that assesses language.
+KIND_SECTION = {
+    "experience": "experience",
+    "behavioural": "experience",
+    "technical": "technical",
+    "knowledge": "technical",
+}
+
+
+def place_unplaced_questions(
+    raw_plan: object, questions: list[Question]
+) -> tuple[object, list[str]]:
+    """MODEL drafts only (like ``enforce_language_check``, no model call): a question id no
+    section lists is appended to the section that fits — the section of another question sharing
+    a requirement id with it, else its kind's section (``KIND_SECTION``), else "technical" /
+    "experience", else the first section; "language check" only when it assesses language.
+    Minutes are untouched. A malformed plan (or a question listed twice) is left for the
+    validator. Returns ``(plan, ["q3 → technical", …])`` — the plan a copy when changed."""
+    if not isinstance(raw_plan, dict) or not isinstance(raw_plan.get("sections"), list):
+        return raw_plan, []
+    sections = [s for s in raw_plan["sections"] if isinstance(s, dict)]
+    if len(sections) != len(raw_plan["sections"]) or not sections:
+        return raw_plan, []
+    listed: dict[str, int] = {}
+    for s in sections:
+        ids = s.get("question_ids")
+        if not isinstance(ids, list):
+            return raw_plan, []
+        for qid in ids:
+            listed[str(qid)] = listed.get(str(qid), 0) + 1
+    missing = [q for q in questions if q.id and q.id not in listed]
+    if not missing:
+        return raw_plan, []
+    plan = copy.deepcopy(raw_plan)
+    by_name = {normalise_section_name(str(s.get("name", ""))): s for s in plan["sections"]}
+    where = {str(qid): s for s in plan["sections"] for qid in s["question_ids"]}
+    placed: list[str] = []
+    for q in missing:
+        target = None
+        if q.assesses_language:
+            target = by_name.get(LANGUAGE_CHECK)
+        for other in questions:
+            if target is not None:
+                break
+            shared = set(q.requirement_ids) & set(other.requirement_ids)
+            home = where.get(other.id)
+            if other.id != q.id and shared and home is not None:
+                if normalise_section_name(str(home.get("name", ""))) != LANGUAGE_CHECK:
+                    target = home
+        for name in (KIND_SECTION.get(q.kind), "technical", "experience"):
+            if target is None and name:
+                target = by_name.get(name)
+        target = target if target is not None else plan["sections"][0]
+        target["question_ids"].append(q.id)
+        where[q.id] = target
+        placed.append(f"{q.id} → {normalise_section_name(str(target.get('name', '')))}")
+    logger.info("placed question(s) the plan left out: %s", placed)
+    return plan, placed
+
+
 def validate_prep(
     obj: object,
     *,
@@ -544,10 +786,15 @@ def validate_prep(
     offer: str,
     target_minutes: int,
     require_all_sections: bool = True,
+    kind_ratio: dict[str, int] | None = None,
 ) -> PrepValidation:
     """The D29 validator for a job-prep reply (or an edited draft, ``require_all_sections=False``
     — the recruiter may remove plan sections). Structural problems go to ``errors``; ungrounded
-    requirements and a rescaled plan are NOT errors (flagged / fixed in code)."""
+    requirements and a rescaled plan are NOT errors (flagged / fixed in code).
+
+    #2373: ``kind_ratio`` (a MODEL draft's requested type mix) makes ``kind`` required on every
+    question and adds the ±``KIND_TOLERANCE`` mix rule (``kind_mix_errors``); without it (an
+    edit, an accept) a missing kind reads as the default and any mix is accepted."""
     v = PrepValidation()
     if not isinstance(obj, dict) or not obj:
         v.errors.append("the reply is not a JSON object")
@@ -560,17 +807,24 @@ def validate_prep(
     if not isinstance(raw_qs, list) or not raw_qs:
         v.errors.append("questions: must be a non-empty list")
         raw_qs = []
+    model = kind_ratio is not None
     v.questions = [
-        parse_question(q, f"questions[{i}]", languages, v.errors) for i, q in enumerate(raw_qs)
+        parse_question(q, f"questions[{i}]", languages, v.errors, require_kind=model)
+        for i, q in enumerate(raw_qs)
     ]
     req_ids = {r.id for r in v.requirements if r.id}
     for e in check_questions(v.questions, [], req_ids):  # languages already checked in parsing
         if e not in v.errors:
             v.errors.append(e)
+    if kind_ratio is not None and v.questions and not any("question kind" in e for e in v.errors):
+        v.errors.extend(kind_mix_errors(v.questions, kind_ratio))
     ids = [q.id for q in v.questions if q.id]
     plan_errors: list[str] = []
+    raw_plan = obj.get("plan")
+    if model:  # W4b carry-over: a MODEL draft's question left out of every section is placed
+        raw_plan, v.placed = place_unplaced_questions(raw_plan, v.questions)
     v.plan, v.rescaled = _parse_plan(
-        obj.get("plan"),
+        raw_plan,
         list(dict.fromkeys(ids)),
         any(q.assesses_language for q in v.questions),
         target_minutes,
@@ -647,6 +901,10 @@ def _plain_item_pl(subject: str, sub: str, detail: str) -> str | None:
             f"{subject}: ma być zadane {ui_i18n.adverb_pl(m.group(1))}, a to nie jest język "
             "rozmowy."
         )
+    if detail.startswith("question kind is missing"):
+        return f"{subject}: wybierz rodzaj pytania — {_kinds_or('pl')}."
+    if m := re.fullmatch(r"question kind (.*) is not one of .*", detail, re.S):
+        return f"{subject}: nieznany rodzaj {m.group(1)} — wybierz: {_kinds_or('pl')}."
     fixed = {
         "ask_language must be a language code": (
             f"{subject}: „język pytania” musi być jednym z języków rozmowy."
@@ -697,6 +955,10 @@ def _plain_item(subject: str, sub: str, detail: str) -> str | None:
     if m := re.fullmatch(r"ask_language '([^']*)' is not a session language", detail):
         name = LANGUAGE_NAMES.get(m.group(1), f"“{m.group(1)}”")
         return f"{subject} is set to be asked in {name}, which is not an interview language."
+    if detail.startswith("question kind is missing"):
+        return f"{subject} needs a type: {_kinds_or('en')}."
+    if m := re.fullmatch(r"question kind (.*) is not one of .*", detail, re.S):
+        return f"{subject} has an unknown type {m.group(1)} — use {_kinds_or('en')}."
     fixed = {
         "ask_language must be a language code": (
             f"{subject}: “ask in” must be one of the interview languages."
@@ -727,6 +989,43 @@ def _plain_item(subject: str, sub: str, detail: str) -> str | None:
     return None
 
 
+def _kind_label(kind: str, lang: str) -> str:
+    """A question type's name in the interface language (the catalogue's ``qkind.*``), lower case."""
+    return ui_i18n.text(f"qkind.{kind}", lang).lower()
+
+
+def _kinds_or(lang: str) -> str:
+    names = [_kind_label(k, lang) for k in QUESTION_KINDS]
+    return ", ".join(names[:-1]) + (" albo " if lang == "pl" else " or ") + names[-1]
+
+
+_KIND_MIX = re.compile(
+    r"questions: kind counts (?P<got>.+) are not within ±(?P<tol>\d+) of the requested (?P<want>.+)"
+)
+
+
+def _kind_counts_plain(listed: str, lang: str) -> str:
+    """``experience 5, technical 1`` with each type named in ``lang``."""
+    out = []
+    for part in listed.split(", "):
+        kind, _, n = part.rpartition(" ")
+        out.append(f"{_kind_label(kind, lang) if kind in QUESTION_KINDS else kind} {n}")
+    return ", ".join(out)
+
+
+def _kind_mix_plain(m: re.Match[str], lang: str) -> str:
+    got, want = _kind_counts_plain(m["got"], lang), _kind_counts_plain(m["want"], lang)
+    if lang == "pl":
+        return (
+            f"Rodzaje pytań nie pasują do zadanych proporcji: w szkicu {got}; proporcje dają "
+            f"{want} (każdy rodzaj może różnić się o {m['tol']})."
+        )
+    return (
+        f"The question types do not follow the requested mix: the draft has {got}; the mix asks "
+        f"for {want} (each type may be off by {m['tol']})."
+    )
+
+
 def _plain_reason_pl(reason: str) -> str:
     """Polish twin of ``plain_reason`` (#2062, D14 note 11-25); unknown → machine form."""
     text = reason.strip()
@@ -734,6 +1033,8 @@ def _plain_reason_pl(reason: str) -> str:
         subject = _subject(m["kind"], int(m["i"]), (m["id"] or "").strip(), "pl")
         plain = _plain_item_pl(subject, m["sub"] or "", m["detail"].strip())
         return plain if plain is not None else reason
+    if m := _KIND_MIX.fullmatch(text):
+        return _kind_mix_plain(m, "pl")
     if m := re.fullmatch(
         r"plan: missing section '([^']*)'( \(a question assesses language\))?", text
     ):
@@ -785,6 +1086,8 @@ def plain_reason(reason: str, lang: str = "en") -> str:
         subject = _subject(m["kind"], int(m["i"]), (m["id"] or "").strip())
         plain = _plain_item(subject, m["sub"] or "", m["detail"].strip())
         return plain if plain is not None else reason
+    if m := _KIND_MIX.fullmatch(text):
+        return _kind_mix_plain(m, "en")
     if m := re.fullmatch(
         r"plan: missing section '([^']*)'( \(a question assesses language\))?", text
     ):
@@ -951,6 +1254,166 @@ def add_missing_nice_requirements(requirements: list[Requirement], offer: str) -
     return added
 
 
+# ── Polish wording: the term list (W4b #2374, data in ``pl_terms.json``) ───────────────────
+
+
+@dataclass(frozen=True)
+class PlTerm:
+    """One term-list entry: ``avoid`` (what the prompt names), ``pattern`` (case-insensitive,
+    matched at a word start in a Polish wording), ``use`` (the usual Polish term)."""
+
+    avoid: str
+    use: str
+    pattern: re.Pattern[str]
+
+
+def load_pl_terms(path: Path | None = None) -> tuple[PlTerm, ...]:
+    """The term list (``PL_TERMS_FILE``; ``path`` for tests). A missing or broken file logs a
+    WARNING and gives an empty list — the draft still works, just without the list."""
+    path = Path(path) if path is not None else PL_TERMS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        out = tuple(
+            PlTerm(
+                avoid=str(t["avoid"]).strip(),
+                use=str(t["use"]).strip(),
+                pattern=re.compile(rf"(?<!\w)(?:{t['pattern']})", re.IGNORECASE),
+            )
+            for t in data["terms"]
+        )
+    except (OSError, ValueError, KeyError, TypeError, re.error) as e:
+        logger.warning("Polish term list %s not read (%s): drafting without it", path, e)
+        return ()
+    return out
+
+
+@lru_cache(maxsize=1)
+def pl_terms() -> tuple[PlTerm, ...]:
+    """The packaged term list, read once per process."""
+    return load_pl_terms()
+
+
+def pl_term_hits(text: str, terms: tuple[PlTerm, ...] | None = None) -> list[tuple[str, PlTerm]]:
+    """``(word found, entry)`` for every term-list hit in one Polish wording (deterministic)."""
+    out: list[tuple[str, PlTerm]] = []
+    for term in pl_terms() if terms is None else terms:
+        for m in term.pattern.finditer(text or ""):
+            out.append((m.group(0), term))
+    return out
+
+
+# W4b: forms the register rule forbids, found by code (never rewritten in code): they are listed
+# for the review pass and, when still there, for the recruiter. Kept apart from the eval rubric's
+# own patterns (scripts/eval_prep.py) so the scorer does not grade the code with itself.
+_PL_LETTER = "a-ząćęłńóśźż"
+_PL_INFORMAL = re.compile(
+    r"(?<!\w)(?:opowiedz|opisz|wyjaśnij|wytłumacz|podaj|przedstaw|wymień|powiedz|omów|porównaj"
+    r"|pokaż|przybliż|zdefiniuj|daj|podziel|wskaż|określ|uzasadnij|zaproponuj|wyobraź"
+    r"|\w+(?:łeś|łaś|łbyś|łabyś)|jesteś|ty|ciebie|tobie|tobą|cię|tw(?:ój|oj\w*|ym|ych|e|ej))(?!\w)",
+    re.IGNORECASE,
+)
+_PL_FORMAL = re.compile(r"(?<!\w)(?:Pan(?:a|u|em|ie|i|ią)?|Państw\w*)(?!\w)")
+_PL_SLASH = re.compile(
+    rf"(?<!\w)\w*[{_PL_LETTER}](?:/[{_PL_LETTER}]\w*|\([{_PL_LETTER}]{{1,4}}\))(?!\w)"
+)
+_PL_GENDERED = re.compile(
+    r"(?<!\w)(?:\w+(?:łeś|łaś|łbyś|łabyś)|\w+ł(?:a)?(?:by)?\s+(?:Pan|Pani)(?:/Pani)?"
+    r"|(?:Pan|Pani)(?:/Pani)?\s+(?:\w+\s+)?\w+ł(?:a)?(?:by)?)(?!\w)"
+)
+
+
+# nouns ending like a past l-form ("Jaki był Pana/Pani udział") — never a gendered verb
+PL_L_NOUNS = frozenset(
+    {
+        "udział",
+        "dział",
+        "rozdział",
+        "zespół",
+        "materiał",
+        "kanał",
+        "sygnał",
+        "artykuł",
+        "potencjał",
+        "pomysł",
+        "przemysł",
+        "zmysł",
+        "kapitał",
+        "interwał",
+        "ideał",
+    }
+)
+
+
+def _is_gender_slash(word: str) -> bool:
+    """``opisał/a``, ``zrobił(a)``, ``kolegą/koleżanką`` — a short ending, or two words sharing
+    a stem; never ``i/lub``, ``frontend/backend``, ``CI/CD``."""
+    if "(" in word:
+        return True
+    left, _, right = word.partition("/")
+    if len(right) <= 4:
+        return word not in ("i/lub", "lub/i")
+    return len(os.path.commonprefix([left.casefold(), right.casefold()])) >= 3
+
+
+def pl_form_problems(text: str, register: str = DEFAULT_PL_REGISTER) -> list[tuple[str, str]]:
+    """``(words, problem)`` in one Polish wording: ``informal`` (a 'ty' form under the formal
+    register), ``formal`` (Pan/Pani under the informal one), ``slash`` (a gender split written
+    out) and ``gendered`` (a gendered past form about the candidate). Deterministic."""
+    out: list[tuple[str, str]] = []
+    if register == "informal":
+        out += [(m.group(0), "formal") for m in _PL_FORMAL.finditer(text or "")]
+    else:
+        out += [(m.group(0), "informal") for m in _PL_INFORMAL.finditer(text or "")]
+    out += [
+        (m.group(0), "slash")
+        for m in _PL_SLASH.finditer(text or "")
+        if _is_gender_slash(m.group(0))
+    ]
+    out += [
+        (m.group(0), "gendered")
+        for m in _PL_GENDERED.finditer(text or "")
+        if not PL_L_NOUNS & set(re.findall(r"\w+", m.group(0).casefold()))
+    ]
+    return out
+
+
+PL_PROBLEM_NAMES = {
+    "informal": "the informal 'ty' form",
+    "formal": "Pan/Pani in the informal register",
+    "slash": "a slash form",
+    "gendered": "a gendered past form",
+}
+
+
+def pl_form_warnings(questions: list[Question], register: str) -> list[str]:
+    """W4b: one draft note listing the register / gender problems left in the Polish wordings
+    (``q7 'Opisz' (the informal 'ty' form)``) — after the review pass, or with it off."""
+    found = [
+        f"{q.id} '{words}' ({PL_PROBLEM_NAMES[problem]})"
+        for q in questions
+        for words, problem in pl_form_problems(q.text.get("pl", ""), register)
+    ]
+    if not found:
+        return []
+    return [f"Polish wording to check: {'; '.join(found)} — edit the Polish wording"]
+
+
+def pl_term_warnings(
+    questions: list[Question], terms: tuple[PlTerm, ...] | None = None
+) -> list[str]:
+    """W4b: one draft warning listing the term-list hits left in the Polish wordings (``q3
+    'tickety' → zgłoszenie (system zgłoszeń)``). Code never rewrites the text: the recruiter
+    edits it (or the review pass already did)."""
+    found = [
+        f"{q.id} '{word}' → {term.use}"
+        for q in questions
+        for word, term in pl_term_hits(q.text.get("pl", ""), terms)
+    ]
+    if not found:
+        return []
+    return [f"Polish wording with a term to replace: {'; '.join(found)} — edit the Polish wording"]
+
+
 def _mentions(term: str, text_norm: str) -> bool:
     t = normalise_text(term).strip(_QUOTE_EDGES)
     return bool(t) and re.search(rf"(?<!\w){re.escape(t)}(?!\w)", text_norm) is not None
@@ -988,8 +1451,9 @@ def draft_warnings(
     """Warnings for the recruiter — never errors, so a draft the recruiter arranged on purpose is
     still accepted: questions in "language check" that do not assess language, 'must'
     requirements no question probes, questions linked to no requirement and (with ``offer``)
-    offer nice-to-have lines no requirement quotes (no extra model call). #2048: plain words —
-    what is wrong, the ids, then (after " — ") what the recruiter can do about it."""
+    offer nice-to-have lines no requirement quotes (no extra model call), and (W4b) term-list
+    hits left in the Polish wordings. #2048: plain words — what is wrong, the ids, then (after
+    " — ") what the recruiter can do about it."""
     out: list[str] = []
     by_id = {q.id: q for q in questions}
     for s in plan.sections if plan else []:
@@ -1019,6 +1483,7 @@ def draft_warnings(
                 f"Nice-to-have lines in the offer no requirement covers: {'; '.join(missing)} — "
                 "add a 'nice to have' requirement for each one you want checked"
             )
+    out += pl_term_warnings(questions)  # W4b: term-list hits left in the Polish wordings
     return out
 
 
@@ -1077,6 +1542,54 @@ def _text_shape(languages: list[str]) -> str:
     return "{" + ", ".join(f'"{code}": "..."' for code in languages) + "}"
 
 
+def polish_rule(register: str = DEFAULT_PL_REGISTER) -> str:
+    """W4b (#2374): the Polish-wording rule of the job, CV and review prompts, by register.
+    ``formal`` (the default, user decision 12-01) = Pan/Pani; ``informal`` = ty. Both prefer
+    gender-neutral forms and forbid slash forms (F3)."""
+    neutral = (
+        "The candidate's gender is unknown: never a past-tense verb about the candidate (it shows "
+        "a gender); for past experience use impersonal forms ('Proszę opowiedzieć o sytuacji, w "
+        "której trzeba było…', 'Co udało się osiągnąć…', 'Jak wyglądało…') or a noun phrase. "
+        "Never a slash or bracket form: not 'opisał/a', 'zrobił(a)', 'kolegą/koleżanką' (write "
+        "'osobą z zespołu'). "
+    )
+    if register == "informal":
+        return (
+            "Polish wording: natural spoken Polish, addressing the candidate as 'ty' (Opowiedz…, "
+            "Opisz…, Jak podchodzisz…), never 'Pan/Pani' and never the plural 'wy'. "
+            + neutral.replace("(it shows", "('musiałeś', 'zrobiłaś' — it shows")
+        )
+    return (
+        "Polish wording: natural spoken Polish in the FORMAL register a Polish recruiter uses "
+        "aloud: 'Proszę opowiedzieć…', 'Proszę opisać…', 'Proszę wyjaśnić…', 'Na czym polega…', "
+        "or 'Pan/Pani' with a PRESENT-tense verb only ('Jak Pan/Pani ocenia…'). Never the "
+        "informal 'ty' (no 'Opowiedz', 'Opisz', 'Wyjaśnij', '-łeś/-łaś', 'twój') and never the "
+        "plural 'wy'. "
+        + neutral.replace("(it shows", "('pracował Pan', 'Pan/Pani musiał' — it shows")
+    )
+
+
+def polish_terms_rule(terms: tuple[PlTerm, ...] | None = None) -> str:
+    """W4b: the term list as one prompt line ("" when the list is empty)."""
+    listed = "; ".join(f"{t.avoid} → {t.use}" for t in (pl_terms() if terms is None else terms))
+    if not listed:
+        return ""
+    return f"Polish terms: never these calques, write the Polish term instead: {listed}. "
+
+
+def _kind_mix_text(counts: dict[str, int]) -> str:
+    """``draft exactly 3 experience, 2 technical, 2 knowledge and 1 behavioural question(s)``
+    (+ the types the mix leaves out) — the prompt's count line (#2373)."""
+    parts = [f"{counts[k]} {k}" for k in QUESTION_KINDS if counts.get(k)]
+    zero = [k for k in QUESTION_KINDS if not counts.get(k)]
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    total = sum(counts.get(k, 0) for k in QUESTION_KINDS)
+    out = f"draft exactly {listed} question{'s' if total != 1 else ''}"
+    if zero:
+        out += f" (no {' or '.join(zero)} question)"
+    return out
+
+
 def build_prep_prompt(
     title: str,
     offer: str,
@@ -1085,13 +1598,19 @@ def build_prep_prompt(
     n_questions: int,
     assess_language: str | None = None,
     max_doc_chars: int = MAX_DOC_CHARS,
+    counts: dict[str, int] | None = None,
+    register: str = DEFAULT_PL_REGISTER,
 ) -> str:
+    """The job-prep prompt. ``counts`` (#2373) = the question count per type the draft must have
+    (``kind_counts``; default: ``DEFAULT_KIND_RATIO`` over ``n_questions``). ``register`` (W4b)
+    = the Polish register (``polish_rule``), used only when Polish is a session language."""
     text = _text_shape(languages)
+    counts = counts if counts is not None else kind_counts(DEFAULT_KIND_RATIO, n_questions)
     shape = (
         "{\n"
         '  "requirements": [{"id": "r1", "text": "...", "kind": "must", "weight": 2, '
         '"source_quote": "exact words copied from the offer"}],\n'
-        f'  "questions": [{{"id": "q1", "text": {text}, "intent": "...", '
+        f'  "questions": [{{"id": "q1", "kind": "...", "text": {text}, "intent": "...", '
         '"expected_signals": ["...", "..."], "requirement_ids": ["r1"], '
         '"assesses_language": false}],\n'
         f'  "plan": {{"target_minutes": {target_minutes}, "sections": ['
@@ -1108,12 +1627,8 @@ def build_prep_prompt(
     else:
         sections = ", ".join(s for s in PLAN_SECTIONS if s != LANGUAGE_CHECK)
         lang_rule = "No language is assessed in this interview: assesses_language=false everywhere."
-    polish = (
-        "Polish wording: natural spoken Polish, addressing the candidate as 'ty' (Opowiedz…, "
-        "Opisz…, past tense as -łeś/-łaś), never 'Pan/Pani' and never the plural 'wy'. "
-        if "pl" in languages
-        else ""
-    )
+    # W4b (#2374): register-driven (was: always 'ty'), + the term list
+    polish = polish_rule(register) + polish_terms_rule() if "pl" in languages else ""
     return (
         f"Job title: {title}\n"
         f"Session languages: {_lang_list(languages)}\n"
@@ -1126,9 +1641,15 @@ def build_prep_prompt(
         "important); source_quote is a short phrase copied character for character from the "
         "offer text above that states the requirement.\n"
         f"2. questions: ids q1, q2, ... text has a non-empty wording in EVERY session language "
-        f"({', '.join(languages)}), same meaning in each. {polish}Ask about the candidate's PAST "
-        "experience (e.g. 'Tell me about a time you…', 'Opowiedz o sytuacji, gdy…'), never a "
-        "hypothetical ('How would you…'). Open questions only: never start with a yes/no opener "
+        f"({', '.join(languages)}), same meaning in each. {polish}kind is the question type, one "
+        f"of {_KIND_LIST}: {_kind_mix_text(counts)}. Per kind: experience = the candidate's "
+        "PAST experience (e.g. 'Tell me about a time you…', 'Opowiedz o sytuacji, gdy…'), never "
+        "a hypothetical ('How would you…'); technical = how a tool or technology the offer "
+        "names works or is used, and may ask 'Explain how…', 'Walk me through…' or 'What is the "
+        "difference between…'; knowledge = a concept, method or standard the role needs, in the "
+        "same 'Explain how… / Walk me through… / What is the difference between…' forms; "
+        "behavioural = character and teamwork (working with others, disagreement, feedback, "
+        "ownership). Open questions only, every kind: never start with a yes/no opener "
         "('Do you', 'Have you', 'Czy'). Specific to THIS offer, no two alike. Every 'must' "
         "requirement is probed by at least one question. intent = what the question finds "
         "out; expected_signals = 2-3 short things a strong answer mentions; requirement_ids = "
@@ -1148,12 +1669,15 @@ def build_cv_prompt(
     languages: list[str],
     n: int,
     max_doc_chars: int = MAX_DOC_CHARS,
+    register: str = DEFAULT_PL_REGISTER,
 ) -> str:
+    """The CV-tailoring prompt; ``register`` (W4b) as in ``build_prep_prompt``."""
     text = _text_shape(languages)
+    polish = polish_rule(register) + polish_terms_rule() if "pl" in languages else ""
     reqs = "\n".join(f"- {r.id} [{r.kind.value}] {r.text}" for r in requirements) or "(none listed)"
     planned = "\n".join(f"- {q.wording(languages[0])}" for q in existing) or "(none yet)"
     shape = (
-        '{"questions": [{"cv_quote": "exact words copied from the CV", '
+        '{"questions": [{"cv_quote": "exact words copied from the CV", "kind": "...", '
         f'"text": {text}, "intent": "...", "expected_signals": ["...", "..."], '
         '"requirement_ids": ["r1"], "assesses_language": false}]}'
     )
@@ -1166,7 +1690,11 @@ def build_cv_prompt(
         "ONE specific, checkable claim in this CV (a role, a date range, a technology, a number, "
         "an achievement). Neutral wording: never assume the claim is false, never judge. "
         "cv_quote = the CV words the question is about, copied character for character. "
-        f"text needs a non-empty wording in EVERY session language ({', '.join(languages)}). "
+        f"text needs a non-empty wording in EVERY session language ({', '.join(languages)}), "
+        f"same meaning in each. {polish}"
+        f"kind = the question type, one of {_KIND_LIST}: experience for what the candidate "
+        "did, technical or knowledge for explaining a technology or concept the CV names, "
+        "behavioural for character and teamwork. "
         "requirement_ids = ids from the job requirements above only (may be empty).\n\n"
         f"Return JSON with exactly this shape:\n{shape}\n"
     )
@@ -1181,6 +1709,227 @@ def build_repair_prompt(
         f"It failed these checks:\n{listed}\n\n"
         "Return the corrected, COMPLETE JSON object (same shape), fixing every listed problem."
     )
+
+
+# ── the PL review pass (W4b #2374): the ``pl_wording`` row ──────────────────────────────────
+
+PL_REVIEW_FAILED = (
+    "Polish review not applied: the review call failed — the Polish wording is the unreviewed "
+    "draft, check it before you accept"
+)
+PL_REVIEW_MISMATCH = (
+    "Polish review not applied: the reply did not keep the same questions, count and types — the "
+    "Polish wording is the unreviewed draft, check it before you accept"
+)
+
+
+def pl_grammar_rule(ref: str | None = None) -> str:
+    """G34 (#2402): the review pass's grammar rules — the two errors and the drift the 12-07
+    native read found: ``się`` at the end of a question, a foreign name left in the nominative
+    after a preposition, the wording drifting from the other language's meaning. Register-blind:
+    it bans no formal form (D29). Round 1 (12-09) also asked for "the candidate's own part" and
+    less stiff impersonal forms: the model answered with a gendered past ("Pan/Pani miał") and a
+    new sentence-final "się", so the rules stay narrow and the gender rule wins."""
+    name = LANGUAGE_NAMES.get(ref, ref) if ref else ""
+    meaning = (
+        f"(c) keep the {name} meaning: the same question (a 'how' stays a 'how', a 'what' stays "
+        "a 'what'), nothing added or dropped. "
+        if ref
+        else "(c) keep the meaning: nothing added or dropped. "
+    )
+    return (
+        "Polish grammar: (a) 'się' never ends a question: put it before the verb ('Jak to się "
+        "rozwiązało?', not 'Jak to rozwiązywało się?') or use another form ('Jakie narzędzia były "
+        "wykorzystywane?'); (b) a foreign tool or product name takes the case its preposition "
+        "needs ('między Kafką a RabbitMQ', 'z Dockerem', 'pod Linuksem'); a name Polish leaves "
+        "undeclined (Django, FastAPI, SQL) stays as it is; when unsure, rephrase so no "
+        f"preposition needs a case ('Czym różnią się Kafka i RabbitMQ…'); {meaning}"
+        "The gender rule above still wins over (a)–(c). "
+    )
+
+
+# G34: code's own grammar findings for the review prompt only (never a draft note; kept apart
+# from the eval rubric's patterns, like ``pl_form_problems``).
+_PL_NAME_AFTER_PREP = re.compile(
+    r"(?<!\w)((?i:między|nad|pod|przed|ze|z))\s+([A-Z][a-z]{2,})"
+    r"(?:\s+(?:a|i|oraz)\s+([A-Z][a-z]{2,}))?(?!\w)"
+)
+_PAN_FORMS = frozenset({"Pan", "Pana", "Panu", "Panem", "Panie", "Pani"})
+
+
+def pl_grammar_hints(text: str) -> list[tuple[str, str]]:
+    """``(words, what to do)`` for the review prompt: a Title-case foreign name after między /
+    nad / pod / przed / z still in the nominative (a bare consonant, or -a except after z), and a
+    sentence of 3+ words that ends on ``się``. Deterministic; Pan/Pani forms are not names."""
+    out: list[tuple[str, str]] = []
+    for m in _PL_NAME_AFTER_PREP.finditer(text or ""):
+        prep_word = m.group(1)
+        for name in (m.group(2), m.group(3)):
+            if not name or name in _PAN_FORMS or name.endswith("em"):
+                continue
+            last = name[-1]
+            if last not in "aeiouy" or (last == "a" and prep_word.casefold() not in ("z", "ze")):
+                out.append((f"{prep_word} {name}", "decline the name after the preposition"))
+    for sentence in re.findall(r"[^.?!]+", text or ""):
+        words = re.findall(r"\w+", sentence)
+        if len(words) >= 3 and words[-1].casefold() == "się":
+            out.append((f"{words[-2]} {words[-1]}", "'się' at the end of the question"))
+    return out
+
+
+def build_pl_review_prompt(
+    questions: list[Question],
+    languages: list[str],
+    register: str = DEFAULT_PL_REGISTER,
+    terms: tuple[PlTerm, ...] | None = None,
+) -> str:
+    """The PL-only review prompt: each question's id, kind, the other session language's wording
+    (the meaning to keep) and the Polish one; the reply carries only ``id``, ``kind``, ``pl``."""
+    ref = next((code for code in languages if code != "pl"), None)
+    items = []
+    for q in questions:
+        item: dict[str, str] = {"id": q.id, "kind": q.kind}
+        if ref:
+            item[ref] = q.text.get(ref, "")
+        item["pl"] = q.text.get("pl", "")
+        items.append(item)
+    if ref:
+        meaning = (
+            f"means exactly what its {LANGUAGE_NAMES.get(ref, ref)} ('{ref}') wording means — "
+            "keep every tool, technology, number and scope it names, add nothing, drop nothing"
+        )
+    else:
+        meaning = "keeps its meaning exactly — add nothing, drop nothing"
+    shape = '{"questions": [{"id": "q1", "kind": "experience", "pl": "..."}]}'
+    # code's own findings (deterministic) — the model fixes these first
+    found: list[str] = []
+    for q in questions:
+        wording = q.text.get("pl", "")
+        listed = [f"'{w}' ({PL_PROBLEM_NAMES[p]})" for w, p in pl_form_problems(wording, register)]
+        listed += [f"'{w}' (write '{t.use}')" for w, t in pl_term_hits(wording, terms)]
+        listed += [f"'{w}' ({what})" for w, what in pl_grammar_hints(wording)]  # G34
+        if listed:
+            found.append(f"- {q.id}: " + "; ".join(listed))
+    problems = (
+        "Problems found in the Polish wordings — fix every one:\n" + "\n".join(found) + "\n\n"
+        if found
+        else ""
+    )
+    return (
+        "Interview questions a recruiter will read aloud (JSON):\n"
+        f"{json.dumps(items, ensure_ascii=False, indent=1)}\n\n"
+        f"{problems}"
+        f"Rewrite ONLY the Polish ('pl') wording of each question so that it {meaning}. "
+        f"{polish_rule(register)}{pl_grammar_rule(ref)}{polish_terms_rule(terms)}"
+        "Keep each question's type: an experience question stays about past experience. A "
+        "Polish wording that already follows these rules is returned unchanged.\n\n"
+        f"Return JSON with exactly this shape: {shape} — every question above once, in the same "
+        "order, with its id and kind unchanged."
+    )
+
+
+def validate_pl_review(obj: object, questions: list[Question]) -> tuple[dict[str, str], list[str]]:
+    """The review reply → ``{id: new Polish wording}`` and the errors. The reply must keep the
+    same ids (each once), the same count and the same kinds, each with a non-empty ``pl``."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("questions"), list):
+        return {}, ["the reply is not a JSON object with a 'questions' list"]
+    raw = obj["questions"]
+    want = {q.id: q for q in questions}
+    errors: list[str] = []
+    if len(raw) != len(questions):
+        errors.append(f"{len(raw)} question(s) back, {len(questions)} sent")
+    out: dict[str, str] = {}
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            errors.append(f"questions[{i}]: must be an object")
+            continue
+        qid = _as_id(item.get("id"))
+        if qid not in want:
+            errors.append(f"questions[{i}]: id {qid!r} was not sent")
+            continue
+        if qid in out:
+            errors.append(f"questions[{i}]: id {qid!r} twice")
+            continue
+        kind = item.get("kind")
+        code = kind.strip().casefold() if isinstance(kind, str) else ""
+        if _KIND_ALIASES.get(code, code) != want[qid].kind:
+            errors.append(f"{qid}: kind {kind!r}, sent {want[qid].kind!r}")
+        wording = item.get("pl")
+        if not isinstance(wording, str) or not wording.strip():
+            errors.append(f"{qid}: no Polish wording")
+        else:
+            out[qid] = wording.strip()
+    missing = [qid for qid in want if qid not in out]
+    if missing and not errors:
+        errors.append(f"not returned: {', '.join(missing)}")
+    return out, errors
+
+
+def review_pl_wording(
+    questions: list[Question],
+    languages: list[str],
+    chat: object,
+    register: str = DEFAULT_PL_REGISTER,
+    terms: tuple[PlTerm, ...] | None = None,
+) -> PlReview:
+    """W4b: ONE PL-only model call over a VALID draft's questions (no repair). On a reply that
+    keeps the same ids, count and kinds, ONLY ``text["pl"]`` of each question changes (in
+    place); anything else — a failed call, unparsable JSON, a changed id / count / kind, an
+    empty wording — leaves every question as drafted and records ``fell_back`` + the reason."""
+    rec = PlReview()
+    polish = [q for q in questions if (q.text.get("pl") or "").strip()]
+    if "pl" not in languages or not polish:
+        rec.skipped = "no_polish"
+        return rec
+    prompt = build_pl_review_prompt(polish, languages, register, terms)
+    rec.ran, rec.reviewed = True, len(polish)
+    t0 = time.perf_counter()
+    try:  # a provider may be built on first use (workspace): its ChatError is a fallback too
+        rec.provider = str(getattr(chat, "name", "") or "").partition(":")[0]
+        rec.model = str(getattr(chat, "model_name", "") or "")
+        rec.backend = route_backend(rec.provider)
+        reply = chat.complete(  # type: ignore[attr-defined]
+            prompt, system=PL_REVIEW_SYSTEM, max_tokens=PL_REVIEW_MAX_TOKENS
+        )
+    except ChatError as e:
+        rec.fell_back, rec.note = True, f"the review call failed: {e}"
+    else:
+        rec.input_tokens = int(getattr(reply, "input_tokens", 0) or 0)
+        rec.output_tokens = int(getattr(reply, "output_tokens", 0) or 0)
+        obj = _extract_json(strip_think_blocks(getattr(reply, "text", "") or ""))
+        wordings, errors = validate_pl_review(obj, polish)
+        if errors:
+            rec.fell_back = True
+            rec.note = "the reply did not keep the same questions: " + "; ".join(errors[:6])
+        else:
+            for q in polish:
+                if wordings[q.id] != q.text["pl"]:
+                    q.text["pl"] = wordings[q.id]
+                    rec.changed.append(q.id)
+    rec.wall_seconds = round(time.perf_counter() - t0, 2)
+    if rec.fell_back:
+        logger.warning("Polish review not applied (%s): the draft keeps its wording", rec.note)
+    else:
+        logger.info("Polish review: %d of %d wording(s) rewritten", len(rec.changed), len(polish))
+    return rec
+
+
+def pl_review_notes(review: PlReview) -> list[str]:
+    """The recruiter's note when the review pass fell back (``PL_REVIEW_*``, localised)."""
+    if not review.fell_back:
+        return []
+    return [PL_REVIEW_FAILED if review.note.startswith("the review call") else PL_REVIEW_MISMATCH]
+
+
+def _pl_review_for(
+    questions: list[Question], languages: list[str], reviewer: object | None, register: str
+) -> PlReview:
+    """The review step of a draft: skipped without Polish or without a reviewer (= off)."""
+    if "pl" not in languages:
+        return PlReview(skipped="no_polish")
+    if reviewer is None:
+        return PlReview(skipped="off")
+    return review_pl_wording(questions, languages, reviewer, register)
 
 
 # ── model calls (the only I/O besides the draft files) ──────────────────────────────────────
@@ -1291,9 +2040,11 @@ def _generate(
     Still invalid → ``PrepError`` (with the stats, for the caller's measurement). The repair
     prompt goes through ``fit_repair_prompt`` (``rebuild``/``doc_chars``: the prompt with a
     shorter document excerpt, and the document's full length)."""
+    provider = str(getattr(chat, "name", "") or "").partition(":")[0]
     stats = PrepStats(
         model=str(getattr(chat, "model_name", "") or ""),
-        provider=str(getattr(chat, "name", "") or "").partition(":")[0],
+        provider=provider,
+        backend=route_backend(provider),
     )
     t0 = time.perf_counter()
     obj, text = _ask(chat, prompt, max_tokens, stats)
@@ -1333,6 +2084,9 @@ def draft_job_prep(
     target_minutes: int = DEFAULT_TARGET_MINUTES,
     n_questions: int = DEFAULT_N_QUESTIONS,
     replace_bank: bool = False,
+    ratio: dict[str, int] | None = None,
+    register: str = DEFAULT_PL_REGISTER,
+    reviewer: object | None = None,
 ) -> PrepDraft:
     """Draft requirements, questions and a timed plan from the job's offer (D29) and write them
     to ``jobs/<job>/draft.json`` (pending; ``job.json`` is not touched). Overwrites an older
@@ -1340,8 +2094,20 @@ def draft_job_prep(
 
     ``replace_bank`` (#2067, the one-pass "regenerate job questions"): when the job has a bank,
     the draft is marked ``replaces_bank`` — the editors show it in place of the bank and Accept
-    replaces the bank with it."""
+    replaces the bank with it.
+
+    ``ratio`` (#2373): the question-type mix in percent (default ``DEFAULT_KIND_RATIO``). The
+    prompt asks for ``kind_counts(ratio, n_questions)``; the validator requires a kind on every
+    question and each type's count within ±``KIND_TOLERANCE`` (else the usual repair call). The
+    ratio and the counts are recorded in the draft.
+
+    W4b (#2374): ``register`` = the Polish register of the prompt (``polish_rule``);
+    ``reviewer`` = the ``pl_wording`` route's chat — with Polish a session language, the valid
+    draft gets the PL-only review pass (``review_pl_wording``); None = the pass is off. The
+    register and the pass's record are kept in the draft; term-list hits are warnings."""
     job_dir = Path(job_dir)
+    mix = kind_ratio(ratio)
+    counts = kind_counts(mix, n_questions)
     spec = load_job(job_dir)
     offer = offer_text(job_dir)
     if not offer.strip():
@@ -1361,20 +2127,31 @@ def draft_job_prep(
             n_questions,
             spec.languages.assess_language,
             max_doc_chars,
+            counts,
+            register,
         )
 
     def validate(obj: object) -> PrepValidation:
-        return validate_prep(obj, languages=languages, offer=offer, target_minutes=target_minutes)
+        return validate_prep(
+            obj, languages=languages, offer=offer, target_minutes=target_minutes, kind_ratio=mix
+        )
 
     v, stats = _generate(chat, build(), validate, PREP_MAX_TOKENS, build, len(offer))
     assert v.plan is not None  # no errors → a plan
     # Model drafts only: an edited draft keeps the recruiter's arrangement (draft_warnings).
+    stats.placed_questions = list(v.placed)  # W4b carry-over (in validate_prep)
     stats.language_moves = enforce_language_check(v.questions, v.plan)
     stats.added_nice = add_missing_nice_requirements(v.requirements, offer)
     stats.linked_questions = link_unlinked_questions(v.questions, v.requirements)
     set_default_ask_languages(v.questions, spec.languages)  # D15 note 11-25, in code
+    review = _pl_review_for(v.questions, languages, reviewer, register)  # W4b
     # #2048: what code did, then (after " — ") what the recruiter may want to check
     notes = [
+        f"Placed {p.split(' → ')[0]} in '{p.split(' → ')[1]}' (the model left it out of the "
+        "plan) — check that the section fits"
+        for p in stats.placed_questions
+    ]
+    notes += [
         f"Moved {m}, because it does not assess language — check that the new section fits"
         for m in stats.language_moves
     ]
@@ -1388,6 +2165,7 @@ def draft_job_prep(
         f"Linked {link} (the question names it) — change the link if it is wrong"
         for link in stats.linked_questions
     ]
+    notes += pl_review_notes(review)
     draft = PrepDraft(
         job_title=spec.title,
         languages=languages,
@@ -1397,10 +2175,16 @@ def draft_job_prep(
         plan=v.plan,
         ungrounded=v.ungrounded,
         unprobed_musts=unprobed_must_requirements(v.requirements, v.questions),
-        warnings=notes + draft_warnings(v.requirements, v.questions, v.plan, offer),
+        warnings=notes
+        + draft_warnings(v.requirements, v.questions, v.plan, offer)
+        + (pl_form_warnings(v.questions, register) if "pl" in languages else []),
         created_at=now_iso(),
         stats=stats,
         replaces_bank=replace_bank and bool(spec.questions),
+        kind_ratio=mix,
+        kind_counts=counts,
+        pl_register=register if "pl" in languages else "",
+        pl_review=review,
     )
     save_json(draft, job_dir / DRAFT_FILE)
     if draft.ungrounded:
@@ -1440,6 +2224,7 @@ def _draft_as_reply(draft: PrepDraft) -> dict[str, Any]:
                 "requirement_ids": list(q.requirement_ids),
                 "assesses_language": q.assesses_language,
                 "ask_language": q.ask_language,
+                "kind": q.kind,
             }
             for q in draft.questions
         ],
@@ -1574,6 +2359,8 @@ def draft_cv_questions(
     n: int = DEFAULT_N_CV_QUESTIONS,
     requirements: list[Requirement] | None = None,
     existing: list[Question] | None = None,
+    register: str = DEFAULT_PL_REGISTER,
+    reviewer: object | None = None,
 ) -> list[Question]:
     """Questions probing the claims in this bundle's CV (``docs/cv.*``), marked ``cv_tailored``,
     written to ``<interview>/draft_cv.json`` — never job.json, never a template (D28/D29). No
@@ -1581,7 +2368,11 @@ def draft_cv_questions(
 
     ``requirements`` / ``existing`` (D29 note 11-25): the one-pass prepare drafts the CV questions
     against the job questions drafted in the same run (not yet in the bundle); default = the
-    bundle's own requirements and questions."""
+    bundle's own requirements and questions.
+
+    W4b: ``register`` / ``reviewer`` as in ``draft_job_prep``. These questions are candidate
+    data (D28): the CALLER hands a cloud ``reviewer`` only on the run's candidate-docs tick
+    (D12/SI1), else a local one."""
     folder = Path(interview_dir)
     session = load_session(folder)
     cv = session.candidate.cv.strip()
@@ -1596,7 +2387,7 @@ def draft_cv_questions(
     taken = {q.id for q in session.questions} | {q.id for q in planned}
 
     def build(max_doc_chars: int = MAX_DOC_CHARS) -> str:
-        return build_cv_prompt(cv, reqs, planned, languages, n, max_doc_chars)
+        return build_cv_prompt(cv, reqs, planned, languages, n, max_doc_chars, register)
 
     def validate(obj: object) -> PrepValidation:
         return validate_cv_questions(
@@ -1605,6 +2396,7 @@ def draft_cv_questions(
 
     v, stats = _generate(chat, build(), validate, CV_MAX_TOKENS, build, len(cv))
     set_default_ask_languages(v.questions, session.languages)  # D15 note 11-25, in code
+    review = _pl_review_for(v.questions, languages, reviewer, register)  # W4b
     draft = CvDraft(
         questions=v.questions,
         cv_quotes=v.cv_quotes,
@@ -1612,6 +2404,11 @@ def draft_cv_questions(
         languages=languages,
         created_at=now_iso(),
         stats=stats,
+        pl_register=register if "pl" in languages else "",
+        pl_review=review,
+        warnings=pl_review_notes(review)
+        + pl_term_warnings(v.questions)
+        + (pl_form_warnings(v.questions, register) if "pl" in languages else []),
     )
     save_json(draft, folder / CV_DRAFT_FILE)
     return draft.questions
@@ -1691,6 +2488,10 @@ class PreparedSet:
     # #2067: a "regenerate" draft is shown in place of the bank — how many bank questions Accept
     # replaces (0 = the draft, if any, merges into the bank)
     replaces_bank: int = 0
+    # W4b (#2374): the pending drafts' PL review records (None = no such draft) and register
+    job_review: PlReview | None = None
+    cv_review: PlReview | None = None
+    pl_register: str = ""
 
 
 def prepared_set(job_dir: Path, interview_dir: Path) -> PreparedSet:
@@ -1710,11 +2511,15 @@ def prepared_set(job_dir: Path, interview_dir: Path) -> PreparedSet:
         out.job_source, out.notes, out.job_stats = "draft", list(draft.warnings), draft.stats
         out.job_ungrounded = [req_map.get(r, r) for r in draft.ungrounded]
         out.target_minutes = draft.target_minutes
+        out.job_review, out.pl_register = draft.pl_review, draft.pl_register
     session = load_json(Session, folder / SESSION_FILE)
     cv_qs = [copy.deepcopy(q) for q in session.questions if q.cv_tailored]
     if (folder / CV_DRAFT_FILE).is_file():
         cvd = load_cv_draft(folder)
         out.cv_stats = cvd.stats
+        out.cv_review = cvd.pl_review  # W4b: its fallback note joins the editor's notes
+        out.pl_register = out.pl_register or cvd.pl_register
+        out.notes += [w for w in cvd.warnings if w.startswith("Polish review not applied")]
         taken = {q.id for q in spec.questions} | {q.id for q in cv_qs}
         for q in cvd.questions:
             new_id = q.id if q.id not in taken else _next_id("cv", taken)
@@ -1821,6 +2626,8 @@ def accept_prepared(
         if old is not None:  # never lose a question's live state (asked / answers / notes)
             new_q.state, new_q.asked_at = old.state, old.asked_at
             new_q.answers, new_q.notes = old.answers, old.notes
+            new_q.asked_marks = list(old.asked_marks)  # W7 (#2378): the ask's marks + anchor
+            new_q.asked_anchor_at = old.asked_anchor_at
         questions.append(new_q)
     session.questions = questions
     session.job.requirements = copy.deepcopy(v.requirements)
@@ -1845,3 +2652,44 @@ def accept_prepared(
 
 def to_dict_list(items: list[Any]) -> list[dict[str, Any]]:
     return [to_dict(x) for x in items]
+
+
+# ── #2376: the candidate's name / current title — model fallback (rules found nothing) ───────
+# Called only when ``intake.cv_profile`` finds neither, through the run's prep profile; on an
+# api profile the caller sends the CV only with the per-run tick (D12 amendment 11-26, SI1).
+# The reply is grounded like D17: a value is kept only when it appears in the CV verbatim
+# (case and spacing aside) — the model copies, it never composes a name or a title.
+
+CV_PROFILE_SYSTEM = "You copy facts from a CV. Reply with one JSON object and nothing else."
+CV_PROFILE_HEAD_CHARS = 4000  # the header and the latest job sit at the top of a CV
+CV_PROFILE_MAX_TOKENS = 200
+
+
+def cv_profile_prompt(cv_text: str) -> str:
+    return (
+        "From the CV below, copy the candidate's full name and their current (most recent) job "
+        'title exactly as written. Reply as JSON: {"name": "...", "title": "..."}. Use "" for '
+        "anything the CV does not state. Do not translate or guess.\n\nCV:\n"
+        + cv_text[:CV_PROFILE_HEAD_CHARS]
+    )
+
+
+def _squash(s: str) -> str:
+    return " ".join(s.lower().split())
+
+
+def cv_profile_from_model(chat: object, cv_text: str) -> CvProfile:
+    """One model call; returns the grounded name/title (``source="model"``) or an empty profile."""
+    reply = chat.complete(  # type: ignore[attr-defined]
+        cv_profile_prompt(cv_text), system=CV_PROFILE_SYSTEM, max_tokens=CV_PROFILE_MAX_TOKENS
+    )
+    obj = _extract_json(strip_think_blocks(getattr(reply, "text", "") or ""))
+    haystack = _squash(cv_text[:CV_PROFILE_HEAD_CHARS])
+    kept: dict[str, str] = {}
+    for key in ("name", "title"):
+        val = obj.get(key)
+        val = " ".join(val.split())[:MAX_PROFILE_CHARS] if isinstance(val, str) else ""
+        kept[key] = val if val and _squash(val) in haystack else ""
+    if not (kept["name"] or kept["title"]):
+        return CvProfile()
+    return CvProfile(kept["name"], kept["title"], "model")

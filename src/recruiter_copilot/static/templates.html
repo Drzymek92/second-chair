@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="tpls.doc_title">Second Chair templates</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/workspace.css">
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/workspace.js"></script>
+</head>
+<body>
+<!-- W6a (#2371): the templates (moved from the home page): list, show, delete — the existing
+     GET/DELETE /api/templates/{name}; the list is GET /api/templates -->
+<div id="topbar" data-topbar="templates"></div>
+<header class="top">
+  <h1 data-i18n="tpls.h1">Templates</h1>
+  <div class="toolbar" id="display-host"></div>
+  <p class="disclosure" id="disclosure"></p>
+</header>
+<main class="page">
+  <section class="card" aria-labelledby="tpl-h">
+    <h2 id="tpl-h" data-i18n="tpls.h1">Templates</h2>
+    <p class="lead" data-i18n="tpls.lead">Reusable question sets, saved from a job or an interview. Apply one on a job's page.</p>
+    <div id="templates"><p class="empty" data-i18n="common.loading">Loading…</p></div>
+    <p class="status" id="tpl-status" role="status"></p>
+  </section>
+</main>
+<script>
+"use strict";
+window.scI18n.apply();
+let DATA = null;
+
+// Naming rule (tests/test_workspace_pages.py): a value spliced into markup is escapeHtml(…)'d;
+// a helper that returns ready markup is named …Html.
+function templateHtml(tp) {
+  return '<li class="item" data-tpl="' + escapeHtml(tp.slug) + '"><div class="top"><h3>' + escapeHtml(tp.name) + '</h3>' +
+    '<span class="meta">' + escapeHtml(t("count.questions", { n: tp.questions })) +
+    (tp.has_plan ? escapeHtml(t("home.tpl_plan")) : '') + '</span></div>' +
+    '<div class="actions"><button type="button" class="small" data-act="show" data-tpl="' + escapeHtml(tp.slug) + '" aria-expanded="false">' +
+    escapeHtml(t("common.show")) + '</button>' +
+    '<button type="button" class="small danger" data-act="delete" data-tpl="' + escapeHtml(tp.slug) + '">' +
+    escapeHtml(t("home.tpl_delete")) + '</button></div>' +
+    '<div class="tpl-body" hidden></div></li>';
+}
+
+function render() {
+  const host = document.getElementById("templates");
+  document.getElementById("disclosure").textContent = disclosureText(DATA.disclosure);
+  if (!DATA.templates.length) {
+    host.innerHTML = '<p class="empty">' + escapeHtml(t("home.tpl_empty")) + '</p>';
+    return;
+  }
+  host.innerHTML = '<ul class="plain">' + DATA.templates.map(templateHtml).join("") + '</ul>';
+}
+
+async function refresh() {
+  try {
+    DATA = await api("GET", "/api/workspace/templates");
+  } catch (e) {
+    document.getElementById("templates").innerHTML = '<p class="status err">' + escapeHtml(errText(e)) + '</p>';
+    return;
+  }
+  render();
+}
+
+document.getElementById("templates").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-act]");
+  if (!b) return;
+  const slug = b.dataset.tpl;
+  const item = b.closest("li[data-tpl]");
+  const st = document.getElementById("tpl-status");
+  if (b.dataset.act === "show") {
+    const body = item.querySelector(".tpl-body");
+    if (!body.hidden) {
+      body.hidden = true;
+      b.setAttribute("aria-expanded", "false");
+      b.textContent = t("common.show");
+      return;
+    }
+    try {
+      const tp = await api("GET", "/api/templates/" + encodeURIComponent(slug));
+      const lang = (tp.languages && tp.languages.primary) || "en";
+      body.innerHTML = '<ol class="tpl-qs">' + tp.questions.map((q) =>
+        '<li>' + escapeHtml((q.text && (q.text[lang] || Object.values(q.text)[0])) || q.id) + '</li>').join("") + '</ol>';
+      body.hidden = false;
+      b.setAttribute("aria-expanded", "true");
+      b.textContent = t("common.hide");
+    } catch (e) {
+      setStatus(st, "err", errText(e));
+    }
+    return;
+  }
+  if (b.dataset.act === "delete") {
+    const ok = await confirmDialog(t("home.tpl_del_title"), t("home.tpl_del_body"), t("home.tpl_del_confirm"),
+      "templates/" + slug + ".json");
+    if (!ok) return;
+    try {
+      await api("DELETE", "/api/templates/" + encodeURIComponent(slug));
+      setStatus(st, "ok", t("home.tpl_deleted"));
+      await refresh();
+    } catch (e) {
+      setStatus(st, "err", errText(e));
+    }
+  }
+});
+
+window.scI18n.onChange(() => { if (DATA) render(); });
+mountDisplayControl(document.getElementById("display-host"));
+refresh();
+</script>
+</body>
+</html>

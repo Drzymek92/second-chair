@@ -14,6 +14,7 @@ Layout (root = ``Settings.workspace_dir``: ``--workspace`` > ``SECOND_CHAIR_WORK
             interviews/<YYYY-MM-DD>_<candidate>/   # one D15 session bundle per interview
                 session.json  docs/cv.<ext> [docs/cv.txt]  docs/job_requirements.md
                 docs/job_info.md  docs/cover_letter.<ext>  docs/previous_summary.<ext>
+                cv_profile.json              # #2376: name/title read from the CV (suggestion)
                 transcript.json  report_*.md|html  ...
         templates/<name>.json            # reusable question sets (templates.py, D29)
 
@@ -30,6 +31,8 @@ Writes are temp + rename. No model call happens here (D29 generation is a separa
 from __future__ import annotations
 
 import copy
+import json
+import os
 import re
 import shutil
 import unicodedata
@@ -38,7 +41,7 @@ from datetime import date as date_cls
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .intake import TEXT_SUFFIXES, check_pasted, decode_text, extract_text
+from .intake import TEXT_SUFFIXES, CvProfile, check_pasted, cv_profile, decode_text, extract_text
 from .models import (
     Candidate,
     Job,
@@ -51,6 +54,7 @@ from .models import (
     load_json,
     save_json,
 )
+from .session_lock import SessionLocked, live_owner
 from .store import (
     DOCS_DIR,
     SESSION_FILE,
@@ -73,6 +77,10 @@ INFO_DOC_STEM = "job_info"
 # Candidate documents an interview may receive next to its CV (D15 docs; candidate data, so only
 # under ``interviews/<…>/docs/``).
 CANDIDATE_DOC_STEMS = ("cover_letter", "previous_summary")
+# #2375: every candidate document the interview row shows (and can remove), the CV first
+CANDIDATE_KINDS = ("cv", *CANDIDATE_DOC_STEMS)
+# #2376: the name / current title read from the CV (``intake.cv_profile`` or the model fallback)
+CV_PROFILE_FILE = "cv_profile.json"
 _DOC_SUFFIXES = (".md", ".txt", ".pdf", ".docx")
 
 SLUG_MAX = 48
@@ -82,6 +90,12 @@ _MAX_SUFFIX = 999
 STATUS_NEW = "no transcript"
 STATUS_TRANSCRIPT = "transcript"
 STATUS_REPORT = "report"
+# W6a (#2371): the state the Interviews / Candidates pages show (``interview_state``), in order
+STATE_PREPARED = "prepared"
+STATE_CONSENT = "consent recorded"
+STATE_CAPTURED = "captured"
+STATE_ANALYSED = "analysed"
+INTERVIEW_STATES = (STATE_PREPARED, STATE_CONSENT, STATE_CAPTURED, STATE_ANALYSED)
 
 # Letters NFKD does not decompose to ASCII (Polish ł, plus a few neighbours).
 _FOLD = str.maketrans(
@@ -275,6 +289,49 @@ def add_offer_docs(
     return added
 
 
+class DocumentNotFound(WorkspaceError, FileNotFoundError):
+    """#2375: the document to remove is not there (the route answers 404)."""
+
+
+_NO_DOC = {  # ui_i18n has the Polish form of each
+    "cv": "this interview has no CV",
+    "cover_letter": "this interview has no cover letter",
+    "previous_summary": "this interview has no previous summary",
+}
+
+
+def _single_name(name: str) -> bool:
+    return bool(name) and Path(name).name == name and not name.startswith(".") and ".." not in name
+
+
+def remove_offer_doc(job_dir: Path, name: str) -> OfferDoc:
+    """#2375: remove one offer document — its stored original, its extracted text and its entry
+    in ``job.json`` — so ``offer_text`` (what prep and a NEW interview's
+    ``docs/job_requirements.md`` read) no longer has it. Existing interviews keep the job text
+    they were created with (their own copy). ``DocumentNotFound`` when ``job.json`` lists no such
+    document."""
+    job_dir = Path(job_dir)
+    spec = load_job(job_dir)
+    hit = next((d for d in spec.offer_docs if d.name == name), None)
+    if hit is None or not _single_name(name):
+        raise DocumentNotFound(f"no offer document {name!r} in this job")
+    spec.offer_docs = [d for d in spec.offer_docs if d is not hit]
+    save_job(job_dir, spec)  # the listing first: a half-removed file is never still listed
+    for fname in {hit.name, hit.text_file}:
+        path = job_dir / OFFER_DIR / fname
+        if _single_name(fname) and path.is_file() and not path.is_symlink():
+            path.unlink()
+    return hit
+
+
+def offer_doc_text(job_dir: Path, doc: OfferDoc) -> str:
+    """One offer document's extracted text ("" when its text file is gone)."""
+    path = Path(job_dir) / OFFER_DIR / doc.text_file
+    return (
+        path.read_text(encoding="utf-8") if _single_name(doc.text_file) and path.is_file() else ""
+    )
+
+
 def offer_text(job_dir: Path) -> str:
     """All offer documents' text, in drop order, each under a ``## <name>`` heading."""
     job_dir = Path(job_dir)
@@ -381,14 +438,85 @@ def set_candidate_doc(interview_dir: Path, kind: str, src: Path) -> OfferDoc:
     return doc
 
 
+def candidate_doc_name(interview_dir: Path, kind: str) -> str:
+    """The stored original of one candidate document (``cv.pdf``, ``cover_letter.md`` …), or ""."""
+    files = _doc_files(Path(interview_dir) / DOCS_DIR, kind)
+    originals = [p for p in files if p.suffix != ".txt"] or files
+    return originals[0].name if originals else ""
+
+
+def remove_candidate_doc(interview_dir: Path, kind: str) -> list[str]:
+    """#2375: remove the interview's CV / cover letter / previous summary — the original and its
+    extracted text — and the copy a cockpit run folded into ``session.json``, so prep and the
+    cockpit no longer read it. Removing the CV also drops the name/title read from it (#2376).
+    Accepted CV questions stay (the recruiter accepted them); a pending CV draft stays for the
+    recruiter to discard. Returns the removed file names; ``DocumentNotFound`` when none."""
+    if kind not in CANDIDATE_KINDS:
+        raise WorkspaceError(f"unknown document kind {kind!r}")
+    interview_dir = Path(interview_dir)
+    files = _doc_files(interview_dir / DOCS_DIR, kind)
+    if not files:
+        raise DocumentNotFound(_NO_DOC[kind])
+    for p in files:
+        p.unlink()
+    _clear_folded(interview_dir, "candidate", kind)
+    removed = [p.name for p in files]
+    if kind == "cv":
+        profile = interview_dir / CV_PROFILE_FILE
+        if profile.is_file():
+            profile.unlink()
+            removed.append(CV_PROFILE_FILE)
+    return removed
+
+
+# ── #2376: the name/title read from the CV (a suggestion, D29) ──────────────────────────────
+
+
+def save_cv_profile(interview_dir: Path, profile: CvProfile) -> None:
+    """Keep what was read from the CV next to the bundle (candidate data: only under
+    ``interviews/<…>/``, so a purge removes it, D18/D28). An empty profile removes the file."""
+    path = Path(interview_dir) / CV_PROFILE_FILE
+    if not profile.found:
+        if path.is_file():
+            path.unlink()
+        return
+    _write_text_atomic(path, json.dumps(profile.as_dict(), ensure_ascii=False) + "\n")
+
+
+def load_cv_profile(interview_dir: Path) -> CvProfile:
+    path = Path(interview_dir) / CV_PROFILE_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return CvProfile()
+    if not isinstance(raw, dict):
+        return CvProfile()
+    val = {
+        k: raw.get(k) if isinstance(raw.get(k), str) else "" for k in ("name", "title", "source")
+    }
+    return CvProfile(val["name"][:120], val["title"][:120], val["source"][:20])
+
+
+def interview_cv_text(interview_dir: Path) -> str:
+    """The CV's extracted text as stored (``docs/cv.txt`` or ``cv.md``), "" without a CV."""
+    docs = Path(interview_dir) / DOCS_DIR
+    for name in ("cv.txt", "cv.md"):
+        if (docs / name).is_file():
+            return (docs / name).read_text(encoding="utf-8")
+    return ""
+
+
 # ── interviews ──────────────────────────────────────────────────────────────────────────────
 
 
 def fresh_question(q: Question) -> Question:
-    """A copy with live state reset: pending, never asked, no answers, no notes (D16)."""
+    """A copy with live state reset: pending, never asked, no answers, no notes (D16) — and no
+    asked-marks / answer anchor (W7, #2378: they are live state of the ask, like ``asked_at``)."""
     out = copy.deepcopy(q)
     out.state = QuestionState.PENDING
     out.asked_at = None
+    out.asked_marks = []
+    out.asked_anchor_at = None
     out.answers = []
     out.notes = ""
     return out
@@ -407,19 +535,27 @@ def _parse_date(value: str | date_cls | None) -> str:
         raise WorkspaceError(f"date {value!r} is not a calendar date") from e
 
 
+def interview_folder_name(day: str, candidate_name: str) -> str:
+    """``<YYYY-MM-DD>_<candidate-slug>`` — how a new interview's folder is named (and a renamed
+    one re-named, W6a), before any ``-2`` collision suffix."""
+    return f"{day}_{slugify(candidate_name, fallback='candidate')}"
+
+
 def create_interview(
     job_dir: Path,
     candidate_name: str,
     date: str | date_cls | None = None,
     cv_file: Path | None = None,
     candidate_docs: dict[str, Path] | None = None,
+    cv_hint: CvProfile | None = None,
 ) -> Path:
     """New D15 bundle ``interviews/<YYYY-MM-DD>_<candidate-slug>/`` built from ``job.json``.
 
     Copies the job's requirements, languages, plan and ``template_ref`` and its questions with
     state reset; the offer text goes to ``docs/job_requirements.md``; the job's info pack (when it
     has one) to ``docs/job_info.md``; the CV (optional) to ``docs/cv.<ext>`` (+ ``docs/cv.txt`` for
-    a PDF/DOCX); ``candidate_docs`` (``cover_letter`` / ``previous_summary`` → file) next to it.
+    a PDF/DOCX) and the name/title read from it to ``cv_profile.json`` (#2376);
+    ``candidate_docs`` (``cover_letter`` / ``previous_summary`` → file) next to it.
     Every document is read BEFORE the folder exists, so a refused one creates nothing. Consent is
     left empty — the cockpit stays gated until it is filled (D18). Returns the bundle folder."""
     job_dir = Path(job_dir)
@@ -436,7 +572,7 @@ def create_interview(
     for path in extra.values():
         extract_text(Path(path))
     max_len = len(day) + 1 + SLUG_MAX
-    base = f"{day}_{slugify(candidate_name, fallback='candidate')}"
+    base = interview_folder_name(day, candidate_name)
     folder = _unique_dir(job_dir / INTERVIEWS_DIR, base, max_len)
     try:
         check_session_id(folder.name)
@@ -444,6 +580,10 @@ def create_interview(
         docs.mkdir()
         if cv_file is not None:
             store_document(docs, Path(cv_file), stem="cv")
+            # #2376: the name/title read from the CV; ``cv_hint`` (a model fallback the page ran
+            # when the rules found nothing) is used only when the rules still find nothing
+            profile = cv_profile(interview_cv_text(folder))
+            save_cv_profile(folder, profile if profile.found else (cv_hint or CvProfile()))
         for kind, path in extra.items():
             store_document(docs, Path(path), stem=kind)
         job_text = offer_text(job_dir)
@@ -467,6 +607,72 @@ def create_interview(
         shutil.rmtree(folder, ignore_errors=True)  # only the folder created above
         raise
     return folder
+
+
+# ── W6a (#2371): rename an interview (the candidate's display name + the bundle folder) ───────
+
+
+class InterviewExists(WorkspaceError, FileExistsError):
+    """The renamed interview's folder name is already taken in this job (the route answers 409)."""
+
+
+def _folder_day(folder: Path, session: Session) -> str:
+    """The date part a renamed folder keeps: its own ``YYYY-MM-DD_`` prefix, else the day the
+    bundle was created, else today."""
+    head = folder.name[:10]
+    for value in (head if folder.name[10:11] == "_" else "", session.created_at[:10]):
+        if _DATE.match(value):
+            try:
+                return date_cls.fromisoformat(value).isoformat()
+            except ValueError:
+                continue
+    return date_cls.today().isoformat()
+
+
+def rename_interview(folder: Path, candidate_name: str) -> Path:
+    """Rename one interview: ``session.json``'s candidate display name (and ``id``, which names the
+    folder) AND the bundle folder, re-slugged the way ``create_interview`` names a new one (the
+    date part kept). Returns the (new) folder.
+
+    - Refused (``SessionLocked``) while a live cockpit holds ``.serve.lock`` — purge's guard.
+    - Refused (``InterviewExists``) when the target folder exists: no ``-2`` suffix, no merge.
+    - One ``os.rename`` within ``interviews/`` (atomic on one filesystem; never copy + delete, SI3),
+      so the CV, consent, ``live.db``, audio, transcript and reports move together and the report
+      URLs (built from the folder name) resolve. ``job.json`` names no interview folder.
+    - The consent record is NOT touched (D18: it records what happened, old spelling included);
+      an existing report keeps the name it was written with."""
+    folder = Path(folder)
+    name = candidate_name.strip()
+    if not name:
+        raise WorkspaceError("an interview needs a candidate name")
+    if folder.is_symlink() or not (folder / SESSION_FILE).is_file():
+        raise WorkspaceError(f"{folder.name} is not an interview folder")
+    owner = live_owner(folder)
+    if owner is not None:
+        raise SessionLocked(
+            f"{folder.name} is being served by a cockpit (PID {owner.get('pid')}) — stop the "
+            "cockpit, then rename"
+        )
+    session = load_json(Session, folder / SESSION_FILE)  # as stored: no docs folded in
+    target = folder.parent / interview_folder_name(_folder_day(folder, session), name)
+    check_session_id(target.name)
+    moved = target.name != folder.name
+    if moved:
+        if target.exists() or target.is_symlink():
+            raise InterviewExists(
+                f"an interview folder {target.name!r} already exists in this job — pick "
+                "another name"
+            )
+        os.rename(folder, target)  # same parent: atomic; never a copy (SI3)
+    try:
+        session.candidate.display_name = name
+        session.id = target.name
+        save_session(session, target)
+    except BaseException:
+        if moved:
+            os.rename(target, folder)  # put the folder back as it was
+        raise
+    return target
 
 
 # ── listings ────────────────────────────────────────────────────────────────────────────────
@@ -502,6 +708,85 @@ def interview_status(folder: Path) -> str:
     if (folder / "transcript.json").is_file() or (folder / "transcript.txt").is_file():
         return STATUS_TRANSCRIPT
     return STATUS_NEW
+
+
+def interview_state(folder: Path, consent_complete: bool) -> str:
+    """W6a: how far one interview got (the Interviews / Candidates pages) — the furthest step
+    its folder shows: a report → analysed; a transcript → captured; a complete consent record →
+    consent recorded; else prepared. Read from the files, never stored."""
+    status = interview_status(folder)
+    if status == STATUS_REPORT:
+        return STATE_ANALYSED
+    if status == STATUS_TRANSCRIPT:
+        return STATE_CAPTURED
+    return STATE_CONSENT if consent_complete else STATE_PREPARED
+
+
+# ── W6b (#2380): housekeeping — which interviews look abandoned ─────────────────────────────
+KEPT_AUDIO_DIR = "audio"  # = live.KEPT_AUDIO_DIR (#2053; not imported: live pulls the audio stack)
+
+
+def transcript_lines(folder: Path) -> int | None:
+    """How many lines the interview's transcript holds: ``transcript.json``'s ``lines`` (a
+    ``transcript.txt`` alone: its non-empty lines), 0 with no transcript, None when a transcript
+    is there but cannot be read (then nothing calls the interview abandoned)."""
+    js, txt = Path(folder) / "transcript.json", Path(folder) / "transcript.txt"
+    try:
+        if js.is_file():
+            data = json.loads(js.read_text(encoding="utf-8"))
+            lines = data.get("lines", []) if isinstance(data, dict) else None
+            return len(lines) if isinstance(lines, list) else None
+        if txt.is_file():
+            return sum(1 for line in txt.read_text(encoding="utf-8").splitlines() if line.strip())
+    except (OSError, ValueError):
+        return None
+    return 0
+
+
+def has_kept_audio(folder: Path) -> bool:
+    """A live capture's kept recording (#2053 ``audio/<role>_<UTC>.wav``) is in the folder."""
+    audio = Path(folder) / KEPT_AUDIO_DIR
+    return audio.is_dir() and any(p.is_file() for p in audio.iterdir())
+
+
+def interview_day(folder: Path, created_at: str = "") -> date_cls | None:
+    """The interview's date: its folder name's ``YYYY-MM-DD``, else ``created_at``'s day."""
+    for text in (Path(folder).name[:10], (created_at or "")[:10]):
+        if _DATE.match(text):
+            try:
+                return date_cls.fromisoformat(text)
+            except ValueError:
+                continue
+    return None
+
+
+def is_abandoned(
+    folder: Path,
+    *,
+    live: bool,
+    today: date_cls,
+    max_lines: int,
+    after_days: int,
+    created_at: str = "",
+) -> bool:
+    """W6b (#2380): an interview that never really happened — offered for a user-confirmed
+    Delete…, never deleted by code. True when ALL hold: no live cockpit (``live``: a live
+    ``.serve.lock`` or a running child), no kept audio, no report, fewer than ``max_lines``
+    transcript lines (none counts as 0; an unreadable transcript never qualifies), and its date
+    at least ``after_days`` days before ``today`` (an interview prepared for today or later is
+    just prepared, not abandoned)."""
+    if live or has_kept_audio(folder) or _reports_in(Path(folder)):
+        return False
+    lines = transcript_lines(folder)
+    if lines is None or lines >= max_lines:
+        return False
+    day = interview_day(folder, created_at)
+    return day is not None and (today - day).days >= after_days
+
+
+def folder_file_count(folder: Path) -> int:
+    """How many files a purge of ``folder`` removes (``store.purge_bundle`` takes every one)."""
+    return sum(1 for p in Path(folder).rglob("*") if p.is_file())
 
 
 def list_interviews(job_dir: Path) -> list[InterviewListing]:

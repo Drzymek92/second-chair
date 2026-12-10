@@ -1,6 +1,7 @@
 """Domain contract for recruiter_copilot (design/DECISIONS.md D15, D16, D17, D20; D28/D29 add the
 workspace ``JobSpec`` and the optional ``plan`` / ``template_ref`` / ``cv_tailored`` fields; the D15
-note 11-25 adds the optional per-question ``ask_language``).
+note 11-25 adds the optional per-question ``ask_language``; #2373 adds the optional per-question
+``kind``, the question type).
 
 Every other module reads and writes these shapes. Stdlib only: dataclasses + json, so a session
 bundle stays inspectable and hand-editable on disk (`sessions/<id>/session.json`).
@@ -21,6 +22,11 @@ from pathlib import Path
 from typing import Any, TypeVar, get_args, get_origin, get_type_hints
 
 SCHEMA_VERSION = 1
+
+# #2373 (W4a): question types, in display / rounding order. ``DEFAULT_QUESTION_KIND`` is what a
+# question without the key (an older file) is read as.
+QUESTION_KINDS = ("experience", "technical", "knowledge", "behavioural")
+DEFAULT_QUESTION_KIND = "experience"
 
 LANGUAGE_DISCLAIMER = (
     "Indicative estimate from an interview transcript only. Not a certified language test; "
@@ -180,6 +186,15 @@ class AnswerSpan:
     t_end: float
     lines: list[TranscriptLine] = field(default_factory=list)
     saved_at: str = ""  # ISO-8601 wall clock
+    # #2378 (W7, D25 amendment 12-08; D15 note proposed — optional and additive, schema stays v1):
+    # ``anchor_at`` = the ``t_start`` of the interviewer line the window started from (the line
+    # the lexical matcher matched to the question, searched back from the click); None = the
+    # window started at the click (fallback, or an older file). ``segments`` = the window's pieces
+    # ``[[t_start, t_end], …]`` (each piece's first line start, last line end) when a re-ask after
+    # another question's line reopened it; empty = one piece ``[t_start, t_end]``. ``lines`` holds only
+    # the pieces' lines, so ``[t_start, t_end]`` is the outer bound, not the content.
+    anchor_at: float | None = None
+    segments: list[list[float]] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -206,6 +221,25 @@ class Question:
     # session languages. "" = the default rule (``default_ask_language``). Optional and additive:
     # an older file without the key loads with "" and the schema stays v1.
     ask_language: str = ""
+    # #2373 (W4a, D15/D29 notes proposed): the question's TYPE — one of ``QUESTION_KINDS``.
+    # Optional and additive like ``ask_language``: an older bundle / template / job.json without
+    # the key loads as ``DEFAULT_QUESTION_KIND`` ("experience" — every question drafted before
+    # #2373 was asked under the past-experience rule). Schema stays v1. Kept a plain string so a
+    # hand-edited unknown value still loads (``kind_or_default`` reads it as the default).
+    kind: str = DEFAULT_QUESTION_KIND
+    # #2378 (W7, D25 amendment 12-08; D15 note proposed): the asked-mark records its anchor.
+    # ``asked_marks`` = every asked-mark click of the current ask (the first one is the one the
+    # window is anchored on; a later one is a re-ask that extends the window, never restarts it);
+    # a pending → asked mark starts a new list. ``asked_anchor_at`` = the ``t_start`` of the
+    # interviewer line matched to the question near the first click, None = click fallback / not
+    # found yet / an older file. ``asked_at`` keeps its meaning (the LAST mark). Optional and
+    # additive: an older file loads with [] / None and its single ``asked_at`` is the first mark.
+    asked_marks: list[float] = field(default_factory=list)
+    asked_anchor_at: float | None = None
+
+    def kind_or_default(self) -> str:
+        """``kind`` when it is one of ``QUESTION_KINDS``, else ``DEFAULT_QUESTION_KIND``."""
+        return self.kind if self.kind in QUESTION_KINDS else DEFAULT_QUESTION_KIND
 
     def wording(self, lang: str) -> str:
         """The question in ``lang``, falling back to any available wording."""
@@ -369,6 +403,11 @@ class QuestionAnalysis:
     # #999 second pass), first-seen order, deduped. Empty = no call was truncated; an older saved
     # report without the key loads with the default.
     truncation: list[str] = field(default_factory=list)
+    # #2066 (opt-in DERIVE_UNSAVED_SPANS): True = the answer was read from a span DERIVED from the
+    # asked-mark (to the line before the next asked-mark), not one saved live; ``derived_span`` is
+    # its [t_start, t_end]. Its confidence is lowered and the report says so. Default False / [].
+    derived: bool = False
+    derived_span: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -433,6 +472,9 @@ class Report:
     # #2007: rule → count of candidate lines the #1995 meta/tool-talk filter withheld from the
     # analysis. Counts only — the report must not re-quote what was withheld.
     withheld_meta_lines: dict[str, int] = field(default_factory=dict)
+    # #2373: question id → its type (``Question.kind``), for the by-type grouping of the
+    # findings. Empty (an older saved report) = the findings render ungrouped, as before.
+    question_kinds: dict[str, str] = field(default_factory=dict)
 
 
 # ── (de)serialisation ─────────────────────────────────────────────────────────────────────

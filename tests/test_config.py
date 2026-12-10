@@ -54,13 +54,13 @@ def test_ollama_context_tokens_defaults_to_the_measured_load_and_follows_cfg_pre
     tmp_path: Path,
 ) -> None:
     """#2014: the window the context truncation signal compares against; CLI > env > file >
-    default (4096 = qwen3:14b's measured load on Ollama 0.40.2)."""
-    assert load_settings(environ={}).ollama_context_tokens == 4096
+    default (#2381: 16384 = the default model qwen3-16k:14b's baked num_ctx)."""
+    assert load_settings(environ={}).ollama_context_tokens == 16384
     env_file = tmp_path / ".env"
     env_file.write_text("OLLAMA_CONTEXT_TOKENS=8192\n")
     assert load_settings(env_file=env_file, environ={}).ollama_context_tokens == 8192
-    environ = {"OLLAMA_CONTEXT_TOKENS": "16384"}
-    assert load_settings(env_file=env_file, environ=environ).ollama_context_tokens == 16384
+    environ = {"OLLAMA_CONTEXT_TOKENS": "4096"}
+    assert load_settings(env_file=env_file, environ=environ).ollama_context_tokens == 4096
     s = load_settings(overrides={"ollama_context_tokens": 2048}, env_file=env_file, environ=environ)
     assert s.ollama_context_tokens == 2048
 
@@ -90,9 +90,13 @@ def test_ollama_reset_before_analyse_defaults_on_and_follows_cfg_precedence(tmp_
 
 
 def test_analyser_default_is_the_precision_anchor() -> None:
-    """D23: the shipped analyser default is qwen3:14b, named by DEFAULT_ANALYSER_MODEL."""
-    assert config.DEFAULT_ANALYSER_MODEL == "qwen3:14b"
-    assert load_settings(environ={}).ollama_model == config.DEFAULT_ANALYSER_MODEL
+    """D23 + #2381: the shipped analyser default is qwen3:14b with a 16384-token window baked in
+    (``qwen3-16k:14b``), named by DEFAULT_ANALYSER_MODEL; the window default matches it."""
+    assert config.DEFAULT_ANALYSER_MODEL == "qwen3-16k:14b"
+    assert config.STOCK_ANALYSER_MODEL == "qwen3:14b"
+    s = load_settings(environ={})
+    assert s.ollama_model == config.DEFAULT_ANALYSER_MODEL
+    assert s.ollama_context_tokens == config.DEFAULT_ANALYSER_CONTEXT_TOKENS == 16384
 
 
 def test_documented_light_fallback_is_a_selectable_config_value() -> None:
@@ -247,7 +251,17 @@ def test_cockpit_port_range_default_env_cli_and_bounds() -> None:
 def test_api_profile_requires_a_key_and_announces_egress() -> None:
     with pytest.raises(SettingsError, match="OPENAI_API_KEY or ANTHROPIC_API_KEY"):
         load_settings(environ={"PROFILE": "api"})
-    s = load_settings(environ={"PROFILE": "api", "ANTHROPIC_API_KEY": "k"})
+    # W3b: PROFILE=api = cloud mode, which includes transcription — an Anthropic key alone
+    # cannot transcribe (no endpoint), so it is refused with why, never run locally instead
+    with pytest.raises(SettingsError, match="Anthropic has no transcription endpoint"):
+        load_settings(environ={"PROFILE": "api", "ANTHROPIC_API_KEY": "k"})
+    s = load_settings(
+        environ={
+            "SECOND_CHAIR_MODE": "mix",
+            "SECOND_CHAIR_BACKEND_ANALYSIS": "cloud",
+            "ANTHROPIC_API_KEY": "k",
+        }
+    )
     assert s.data_leaves_machine() and s.chat_provider_name() == "anthropic"
     s2 = load_settings(environ={"PROFILE": "API", "OPENAI_API_KEY": "k"})
     assert s2.profile is Profile.API and s2.chat_provider_name() == "openai-compatible"

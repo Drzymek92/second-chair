@@ -209,6 +209,164 @@ function confirmDialog(title, bodyText, confirmLabel, pathText) {
   });
 }
 
+// W6a (#2371): one line of text in a native modal <dialog> (rename an interview). Resolves the
+// trimmed text on the confirm button or Enter, null on Cancel / Esc; focus returns to the opener.
+// `noteText` is shown under the field; `check(text)` may return a message that keeps it open.
+function promptDialog(title, label, value, noteText, confirmLabel, check) {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const dlg = document.createElement("dialog");
+    dlg.setAttribute("aria-labelledby", "pd-title");
+    dlg.innerHTML =
+      '<h2 id="pd-title">' + escapeHtml(title) + '</h2>' +
+      '<form method="dialog" class="pd-form"><div class="field"><label for="pd-input">' + escapeHtml(label) + '</label>' +
+      '<input type="text" id="pd-input" maxlength="200" autocomplete="off" aria-describedby="pd-note pd-err"></div>' +
+      '<p class="muted" id="pd-note">' + escapeHtml(noteText || "") + '</p>' +
+      '<p class="field-err" id="pd-err" role="alert"></p>' +
+      '<div class="actions"><button type="submit" class="primary" data-act="yes">' + escapeHtml(confirmLabel) + '</button>' +
+      '<button type="button" data-act="no">' + escapeHtml(t("dialog.cancel")) + '</button></div></form>';
+    document.body.appendChild(dlg);
+    const input = dlg.querySelector("#pd-input");
+    input.value = value || "";
+    let answered = false;
+    function done(v) {
+      if (answered) return;
+      answered = true;
+      if (dlg.open) dlg.close();
+      dlg.remove();
+      if (opener && typeof opener.focus === "function") opener.focus();
+      resolve(v);
+    }
+    dlg.querySelector("form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const text = input.value.trim();
+      const problem = check ? check(text) : "";
+      if (problem) {
+        dlg.querySelector("#pd-err").textContent = problem;
+        input.setAttribute("aria-invalid", "true");
+        input.focus();
+        return;
+      }
+      done(text);
+    });
+    dlg.querySelector('[data-act="no"]').addEventListener("click", () => done(null));
+    dlg.addEventListener("cancel", () => done(null));
+    dlg.addEventListener("close", () => done(null));
+    dlg.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
+// ── W6a (#2371): ONE top bar on every workspace page, and breadcrumbs ───────────────────────
+// A page holds <div id="topbar" data-topbar="<item>"></div>; the bar is drawn here, never copied
+// per page. The page's own item carries aria-current="page". At a phone width (CSS, ≤ 640 px)
+// the items fold into a menu behind one toggle button (aria-expanded; Esc closes it).
+const NAV_ITEMS = [
+  { id: "home", href: "/", key: "nav.home" },
+  { id: "interviews", href: "/interviews", key: "nav.interviews" },
+  { id: "candidates", href: "/candidates", key: "nav.candidates" },
+  { id: "templates", href: "/templates", key: "nav.templates" },
+  { id: "settings", href: "/settings", key: "nav.settings" },
+];
+// W6b (#2382): the Interviews item carries a badge = the cockpits THIS home started that still
+// run (GET /api/workspace/cockpits; the Interviews page lists them with Open / Stop). 0 → none.
+let COCKPIT_COUNT = 0;
+function cockpitBadgeHtml(n, id) {
+  if (!n) return "";
+  return ' <span class="badge" id="' + escapeHtml(id) + '" title="' + escapeHtml(t("nav.cockpits", { n: n })) + '">' +
+    '<span aria-hidden="true">' + escapeHtml(String(n)) + '</span>' +
+    '<span class="sr-only">' + escapeHtml(t("nav.cockpits", { n: n })) + '</span></span>';
+}
+function navItemHtml(it, active) {
+  return '<li><a id="' + escapeHtml("nav-" + it.id) + '" href="' + escapeHtml(it.href) + '"' +
+    (it.id === active ? ' aria-current="page"' : '') + '>' + escapeHtml(t(it.key)) +
+    (it.id === "interviews" ? cockpitBadgeHtml(COCKPIT_COUNT, "nav-cockpits") : "") + '</a></li>';
+}
+// (W6b: the cockpit badge rides on the menu toggle too, so it is seen while the bar is folded)
+function topBarHtml(active, open) {
+  return '<nav class="topbar' + (open ? ' open' : '') + '" aria-label="' + escapeHtml(t("nav.aria")) + '">' +
+    '<a class="brand" href="/">Second Chair</a>' +
+    '<button type="button" class="menu-toggle" id="topbar-toggle" aria-controls="topbar-menu" aria-expanded="' +
+    (open ? 'true' : 'false') + '">' + escapeHtml(t("nav.menu")) +
+    cockpitBadgeHtml(COCKPIT_COUNT, "menu-cockpits") + '</button>' +
+    '<ul class="menu" id="topbar-menu">' + NAV_ITEMS.map((it) => navItemHtml(it, active)).join("") + '</ul></nav>';
+}
+function mountTopBar() {
+  const host = document.querySelector("[data-topbar]");
+  if (!host || host.dataset.mounted) return;
+  host.dataset.mounted = "1";
+  const active = host.dataset.topbar;
+  let open = false;
+  function setOpen(v, focusToggle) {
+    open = v;
+    const bar = host.querySelector(".topbar");
+    const toggle = host.querySelector("#topbar-toggle");
+    bar.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (focusToggle) toggle.focus();
+  }
+  function draw() {
+    const had = host.contains(document.activeElement) ? document.activeElement.id : "";
+    host.innerHTML = topBarHtml(active, open);
+    const again = had ? document.getElementById(had) : null;
+    if (again) again.focus();
+  }
+  draw();
+  host.addEventListener("click", (ev) => {
+    if (ev.target.closest("#topbar-toggle")) {
+      setOpen(!open, false);
+      if (open) host.querySelector("#topbar-menu a").focus();
+    }
+  });
+  host.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && open) setOpen(false, true);
+  });
+  window.scI18n.onChange(draw);
+  TOPBAR_REDRAW = draw;
+  // the badge: one GET per page load (a page that knows better calls scTopBar.setCockpits)
+  api("GET", "/api/workspace/cockpits").then((d) => {
+    if (d && Array.isArray(d.cockpits)) window.scTopBar.setCockpits(d.cockpits.length);
+  }).catch(() => {});
+}
+let TOPBAR_REDRAW = null;
+window.scTopBar = {
+  setCockpits(n) {
+    const v = Math.max(0, Number(n) || 0);
+    if (v === COCKPIT_COUNT) return;
+    COCKPIT_COUNT = v;
+    if (TOPBAR_REDRAW) TOPBAR_REDRAW();
+  },
+  cockpits: () => COCKPIT_COUNT,
+};
+document.addEventListener("DOMContentLoaded", mountTopBar);
+
+// Breadcrumbs: items = [{label, href}], the last one is this page (no link, aria-current).
+function crumbItemHtml(it, last) {
+  return last ? '<li aria-current="page">' + escapeHtml(it.label) + '</li>'
+    : '<li><a href="' + escapeHtml(it.href) + '">' + escapeHtml(it.label) + '</a></li>';
+}
+function crumbsHtml(items) {
+  return '<nav class="crumbs" aria-label="' + escapeHtml(t("nav.crumbs")) + '"><ol>' +
+    items.map((it, i) => crumbItemHtml(it, i === items.length - 1)).join("") + '</ol></nav>';
+}
+function mountCrumbs(host, items) {
+  if (host) host.innerHTML = crumbsHtml(items);
+}
+
+// W6a: the interview state (Interviews / Candidates pages), in the interface language
+function ivStateLabel(state) { return labelOf("ivstate.", state); }
+
+// W6a: rename one interview (display name + folder) — the job page row and the Interviews page.
+// Resolves the server's reply, or null when the recruiter cancels.
+async function renameInterview(job, iv) {
+  const name = await promptDialog(t("rn.title"), t("rn.label"), iv.candidate, t("rn.note"),
+    t("rn.confirm"), (text) => (text ? "" : t("rn.need_name")));
+  if (name == null) return null;
+  return api("POST", "/api/interviews/" + encodeURIComponent(job) + "/" + encodeURIComponent(iv.name) + "/rename",
+    { candidate: name });
+}
+
 // Header "Display" control (theme / text size / font / language), the cockpit's key. A language
 // change applies at once (no reload): the page's own scI18n.onChange handler re-renders.
 function mountDisplayControl(host) {
@@ -237,6 +395,13 @@ function mountDisplayControl(host) {
       '</select></label></div></details>';
   }
   draw();
+  // #2372: the Settings page sets the same language pref from its own select — follow it here
+  window.scI18n.onChange(() => {
+    const own = host.contains(document.activeElement);
+    draw();
+    const again = own ? host.querySelector('select[data-pref="lang"]') : null;
+    if (again) again.focus();
+  });
   host.addEventListener("change", (ev) => {
     const sel = ev.target.closest("select[data-pref]");
     if (!sel) return;
@@ -344,6 +509,12 @@ function labelOf(prefix, value) {
 function sectionLabel(name) { return labelOf("section.", name); }
 function statusLabel(status) { return labelOf("ivstatus.", status); }
 function disclosureText(d) {
+  // W3b: the run mode and exactly which features run in the cloud (prep included)
+  if (d.mode && d.cloud_features && d.cloud_features.length) {
+    return t("disclosure.cloud", { mode: t("sp.mode." + d.mode),
+      features: d.cloud_features.map((f) => t("feature." + f)).join(", ") });
+  }
+  if (d.mode) return t("disclosure.local", { mode: t("sp.mode." + d.mode) });
   return t(d.data_left_machine ? "disclosure.leaves" : "disclosure.stays",
     { profile: d.profile, provider: d.chat_provider });
 }
@@ -362,7 +533,8 @@ function prepDisclosureText(p, choice, run) {
 }
 // Who drafted a draft (PrepStats.provider/model): "on this machine (…)" or "by <provider> (…)".
 function draftedBy(st) {
-  return st.provider === "ollama"
+  // W3b: drafts record their backend; an older draft has only the provider name
+  return (st.backend ? st.backend === "local" : st.provider === "ollama")
     ? t("ed.by_local", { model: st.model })
     : t("ed.by_api", { provider: st.provider, model: st.model });
 }

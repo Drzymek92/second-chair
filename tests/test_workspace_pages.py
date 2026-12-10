@@ -17,7 +17,14 @@ from pathlib import Path
 import pytest
 
 STATIC = Path(__file__).resolve().parent.parent / "src" / "recruiter_copilot" / "static"
-PAGES = ("home.html", "job.html")
+PAGES = (
+    "home.html",
+    "job.html",
+    "settings.html",  # settings: #2372
+    "interviews.html",  # W6a (#2371)
+    "candidates.html",
+    "templates.html",
+)
 JS = STATIC / "workspace.js"
 CSS = STATIC / "workspace.css"
 COCKPIT = STATIC / "cockpit.html"

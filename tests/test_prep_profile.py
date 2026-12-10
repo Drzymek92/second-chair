@@ -21,7 +21,12 @@ from test_workspace_app import BASE, new_job, wait_task
 
 from recruiter_copilot import prep, ui_i18n
 from recruiter_copilot.cli import main
-from recruiter_copilot.config import Settings, SettingsError, load_settings
+from recruiter_copilot.config import (
+    DEFAULT_ANALYSER_MODEL,
+    Settings,
+    SettingsError,
+    load_settings,
+)
 from recruiter_copilot.llm import (
     AnthropicChatProvider,
     ChatError,
@@ -99,7 +104,9 @@ def test_prep_thinking_off_is_a_local_think_off_copy_and_the_api_ignores_it() ->
     assert isinstance(on, OllamaProvider) and on.reasoning_effort == ""  # default unchanged
     off = build_prep_chat_provider(Settings(prep_thinking=False), use_api=False)
     assert isinstance(off, OllamaProvider) and off.reasoning_effort == "none"
-    api = build_prep_chat_provider(Settings(openai_api_key=KEY, prep_thinking=False), use_api=True)
+    api = build_prep_chat_provider(
+        Settings(openai_api_key=KEY, prep_thinking=False, mode="mix"), use_api=True
+    )
     assert isinstance(api, OpenAIChatProvider) and api.reasoning_effort == ""
     # live/analysis providers never read it
     assert build_chat_provider(Settings(prep_thinking=False)).reasoning_effort == ""
@@ -142,24 +149,32 @@ def test_local_runtime_with_api_prep_keeps_live_and_analysis_local(tmp_path: Pat
 
 
 def test_prep_chat_model_and_anthropic(tmp_path: Path) -> None:
+    mix = {"SECOND_CHAIR_MODE": "mix"}  # W3b: a key alone never drafts in the cloud
     s = _load(
         tmp_path,
-        {"OPENAI_API_KEY": KEY, "PREP_CHAT_MODEL": "llama3.1:8b", "OLLAMA_MODEL": "qwen3:14b"},
+        {
+            "OPENAI_API_KEY": KEY,
+            "PREP_CHAT_MODEL": "llama3.1:8b",
+            "OLLAMA_MODEL": "qwen3:14b",
+            **mix,
+        },
     )
     assert build_prep_chat_provider(s, True).model_name == "llama3.1:8b"
     assert build_prep_chat_provider(s, False).model_name == "qwen3:14b"  # local = OLLAMA_MODEL
-    a = _load(tmp_path, {"ANTHROPIC_API_KEY": KEY, "PREP_CHAT_MODEL": "claude-x"})
+    a = _load(tmp_path, {"ANTHROPIC_API_KEY": KEY, "PREP_CHAT_MODEL": "claude-x", **mix})
     chat = build_prep_chat_provider(a, True)
     assert isinstance(chat, AnthropicChatProvider) and chat.model_name == "claude-x"
     assert a.prep_api_provider_name() == "anthropic"
-    with pytest.raises(ChatError, match="needs OPENAI_API_KEY or ANTHROPIC_API_KEY"):
+    with pytest.raises(ChatError, match="needs an API key"):  # G22: no "in the environment"
         build_prep_chat_provider(Settings(), True)
+    with pytest.raises(ChatError, match="local-only mode"):  # a key in local mode: refused
+        build_prep_chat_provider(Settings(openai_api_key=KEY), True)
 
 
 def test_the_default_anthropic_model_is_claude_sonnet_5_5(tmp_path: Path) -> None:
     """#2048 F1: no ANTHROPIC_MODEL / PREP_CHAT_MODEL → claude-sonnet-5-5 (the id a real run
     worked with), for the runtime provider, prep and the picker's label alike."""
-    a = _load(tmp_path, {"ANTHROPIC_API_KEY": KEY})
+    a = _load(tmp_path, {"ANTHROPIC_API_KEY": KEY, "SECOND_CHAIR_MODE": "mix"})
     assert AnthropicChatProvider(a).model_name == "claude-sonnet-5-5"
     assert build_prep_chat_provider(a, True).model_name == "claude-sonnet-5-5"
     assert a.prep_api_model() == "claude-sonnet-5-5"
@@ -192,7 +207,8 @@ class Recorder:
 
 
 def keyed_settings(**kw) -> Settings:
-    return Settings(openai_api_key=KEY, prep_chat_model="big-model", **kw)
+    # W3b: the "Draft with" cloud choice exists in mix / cloud mode only (a key alone: none)
+    return Settings(openai_api_key=KEY, prep_chat_model="big-model", **{"mode": "mix", **kw})
 
 
 def make(root: Path, settings: Settings, local: Recorder, api: Recorder) -> TestClient:
@@ -218,7 +234,8 @@ def test_prep_view_shows_the_picker_only_with_a_key(tmp_path: Path) -> None:
     k = prep_view(keyed_settings(prep_profile=Profile.API))
     assert k["api_available"] and k["default"] == "api"
     assert k["api"] == {"provider": "openai-compatible", "model": "big-model"}
-    assert k["local"] == {"provider": "ollama", "model": "qwen3:14b", "reachable": None}
+    local = DEFAULT_ANALYSER_MODEL  # follows OLLAMA_MODEL (#2381: qwen3-16k:14b)
+    assert k["local"] == {"provider": "ollama", "model": local, "reachable": None}
     c = make(tmp_path / "ws", keyed_settings(), Recorder("ollama", "m"), Recorder("x", "y"))
     slug = new_job(c)
     for url in (f"/api/jobs/{slug}", "/api/workspace"):

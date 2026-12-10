@@ -98,6 +98,16 @@ def test_split_of_empty_or_headingless_text_is_no_sections() -> None:
 # ── detector: candidate lines only, per sentence ────────────────────────────────────────────
 
 
+def test_polite_candidate_ask_reaches_the_pack_but_a_statement_does_not(
+    index: InfoPackIndex,
+) -> None:
+    """#2377: the shared gate takes 'chciałbym zapytać'; the matcher's high-score pass is NOT
+    shared — a candidate statement that echoes a section verbatim is not a question."""
+    got = answer_line(_cand("Chciałbym zapytać o prywatną opiekę medyczną"), 0, index, 0.36)
+    assert [a.section.id for a in got if a.section] == ["s1"]
+    assert answer_line(_cand("Prywatna opieka medyczna, karta sportowa."), 0, index, 0.0) == []
+
+
 def test_detector_only_fires_on_candidate_lines(index: InfoPackIndex) -> None:
     text = "Jakie benefity oferujecie?"
     assert answer_line(_cand(text, speaker=Speaker.INTERVIEWER), 0, index, 0.36) == []

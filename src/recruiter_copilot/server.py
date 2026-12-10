@@ -38,8 +38,8 @@ from typing import Any
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from . import ui_i18n
-from .config import Settings
+from . import procs, ui_i18n
+from .config import Settings, route_for, route_problem, settings_for
 from .info_pack import InfoPackIndex, PackAnswer, answer_transcript, split_sections
 from .live import (
     KEPT_AUDIO_DIR,
@@ -72,7 +72,23 @@ from .pipeline import (
     stats_from_payload,
 )
 from .report import disclosure_from_settings
-from .store import save_session
+from .spans import (  # noqa: F401 — build_answer_span/next_asked_mark/close_before: public here
+    DEFAULT_ANCHOR_LOOKBACK_SECONDS,
+    DEFAULT_MIN_CONFIDENCE,
+    Timeline,
+    build_answer_span,
+    build_timeline,
+    close_before,
+    find_anchor,
+    live_up_to,
+    next_asked_mark,
+    question_marks,
+    save_nudge,
+    unsaved_asked,
+    window_from_timeline,
+    window_span,
+)
+from .store import BadSessionId, check_session_id, save_session
 from .stt import SttProvider, build_stt_provider
 
 logger = logging.getLogger("recruiter_copilot.server")
@@ -102,6 +118,8 @@ class IllegalTransition(ValueError):
 def disclosure_payload(settings: Settings) -> dict[str, Any]:
     """SI1: what would process this session's data — announced on screen and over the socket."""
     d = disclosure_from_settings(settings)
+    analysis = route_for(settings, "analysis")
+    stt_live = route_for(settings, "stt_live")
     return {
         "profile": d.profile.value,
         "stt_provider": d.stt_provider,
@@ -109,17 +127,32 @@ def disclosure_payload(settings: Settings) -> dict[str, Any]:
         "chat_provider": d.chat_provider,
         "chat_model": d.chat_model,
         "data_left_machine": d.data_left_machine,
+        # W3b: the run mode and every route; the cockpit's persistent "audio leaves this
+        # machine" banner reads ``stt_live_cloud`` (before and during capture)
+        "mode": d.mode,
+        "routes": d.routes,
+        "stt_live_cloud": stt_live.backend == "cloud",
+        "stt_live": stt_live.as_record(),
+        # the analyse command's per-run tick: shown only when analysis runs in the cloud
+        "analysis": analysis.as_record(),
+        "lines": ui_i18n.si1_route_lines(settings),
     }
 
 
 def answer_span_view(span: AnswerSpan) -> dict[str, Any]:
-    """One saved answer span for the tracker (F4). ``text`` skips provisional lines (see model)."""
+    """One saved answer span for the tracker (F4). ``text`` skips provisional lines (see model).
+
+    #2378: ``anchor_at`` = where the window started — the matched question line's start (the
+    chip says "from the question at mm:ss"), None = from the click (fallback, or an older span);
+    ``pieces`` > 1 = a re-ask reopened the window after another question."""
     return {
         "t_start": span.t_start,
         "t_end": span.t_end,
         "saved_at": span.saved_at,
         "text": span.text,
         "lines": len(span.lines),
+        "anchor_at": span.anchor_at,
+        "pieces": max(1, len(span.segments)),
     }
 
 
@@ -140,8 +173,11 @@ def question_view(q: Question, languages: Languages) -> dict[str, Any]:
         "intent": q.intent,
         "requirement_ids": list(q.requirement_ids),
         "assesses_language": q.assesses_language,
+        "kind": q.kind_or_default(),  # #2373: the cockpit's type chip
         "state": q.state.value,
         "asked_at": q.asked_at,
+        # #2378: the matched question line the asked-mark was anchored on (None = the click)
+        "asked_anchor_at": q.asked_anchor_at,
         "answers": len(q.answers),
         "answer_spans": [answer_span_view(s) for s in q.answers],
         "notes": q.notes,
@@ -165,6 +201,7 @@ def session_state(
     ``dismissed_pack`` holds the answer keys the interviewer has waved off.
     """
     proposals = compute_proposals(session, transcript, settings, dismissed)
+    nudge = save_nudge(session)
     return {
         "session_id": session.id,
         "candidate": session.candidate.display_name,
@@ -184,6 +221,11 @@ def session_state(
         "counts": session.counts(),
         "transcript": [to_dict(line) for line in transcript],
         "proposals": [p.as_dict() for p in proposals],
+        # #2066 live nudge (UI help only, D16): the previously asked question with no saved span
+        # (the cockpit's "Save answer for <q>" chip), and every asked-but-unsaved question in
+        # asked-mark order ("Save all unsaved (N)" at/after Stop). Neither saves anything.
+        "save_nudge": None if nudge is None else {"question_id": nudge.id},
+        "unsaved": [q.id for q in unsaved_asked(session)],
         "pack": pack_view(session, transcript, settings, dismissed_pack),
         "consent_complete": session.consent.is_complete,
         "disclosure": disclosure_payload(settings),
@@ -206,8 +248,17 @@ def apply_transition(
         raise IllegalTransition(
             f"{question_id}: {q.state.value} → {tgt.value} is not an allowed transition (D16)"
         )
+    before = q.state
     q.state = tgt
     if tgt is QuestionState.ASKED and at is not None:
+        # #2378: a pending → asked mark starts a new ask (its anchor is recorded by the cockpit);
+        # any later mark is a RE-ASK — kept in ``asked_marks`` so it extends the answer window
+        # instead of restarting it. ``asked_at`` stays the last mark, as before.
+        if before is QuestionState.PENDING or q.asked_at is None:
+            q.asked_marks = [at]
+            q.asked_anchor_at = None
+        else:
+            q.asked_marks = [*question_marks(q), at]
         q.asked_at = at
     return q
 
@@ -220,75 +271,8 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def build_answer_span(
-    transcript: list[TranscriptLine],
-    asked_at: float | None,
-    saved_at: str,
-    up_to: float | None = None,
-) -> AnswerSpan:
-    """The transcript span from a question's asked-mark to the current point (D16 / F4).
-
-    Selects every line whose start is at or after ``asked_at`` and no later than ``up_to`` (the
-    current point; defaults to the last line's end). A question with no asked-mark yet (``None``)
-    pins from the transcript start. The span keeps a snapshot of its lines so a later re-transcribe
-    cannot rewrite an already-saved answer.
-    """
-    start = 0.0 if asked_at is None else asked_at
-    end = up_to
-    if end is None:
-        end = transcript[-1].t_end if transcript else start
-    lines = [ln for ln in transcript if ln.t_start >= start and ln.t_start <= end]
-    t_start = lines[0].t_start if lines else start
-    t_end = lines[-1].t_end if lines else end
-    return AnswerSpan(t_start=t_start, t_end=t_end, lines=list(lines), saved_at=saved_at)
-
-
-def next_asked_mark(session: Session, question_id: str) -> float | None:
-    """The earliest asked-mark of ANOTHER question after this question's own (``None`` if none).
-
-    Two questions marked at the same instant do not close each other (strict ``>``), and a
-    question with no asked-mark has nothing to close.
-    """
-    q = session.question(question_id)  # KeyError on unknown id
-    if q.asked_at is None:
-        return None
-    later = [
-        o.asked_at
-        for o in session.questions
-        if o.id != question_id and o.asked_at is not None and o.asked_at > q.asked_at
-    ]
-    return min(later) if later else None
-
-
-def close_before(
-    transcript: list[TranscriptLine], asked_at: float | None, boundary: float
-) -> float:
-    """The ``up_to`` that pins a span to the last line STRICTLY before ``boundary``.
-
-    ``build_answer_span`` is inclusive at ``up_to`` and the boundary is another question's own
-    line (its asked-mark is that line's ``t_start``), so the bound returned is the start of the
-    last line in ``[asked_at, boundary)``. With no line in that window the asked-mark itself is
-    returned — a span holding at most the question's own line.
-    """
-    start = 0.0 if asked_at is None else asked_at
-    starts = [ln.t_start for ln in transcript if start <= ln.t_start < boundary]
-    return max(starts) if starts else start
-
-
-def live_up_to(
-    session: Session, question_id: str, transcript: list[TranscriptLine]
-) -> float | None:
-    """The auto-close bound for a save with no explicit ``up_to`` (#984, D25).
-
-    Once ANOTHER question has been marked asked after this one, the open span stops at the last
-    line before that mark instead of running to now — on a live call "now" may be many questions
-    later. With no later mark the result is ``None``: the literal D16 asked-mark → now, unchanged
-    for replay and post-hoc use.
-    """
-    boundary = next_asked_mark(session, question_id)
-    if boundary is None:
-        return None
-    return close_before(transcript, session.question(question_id).asked_at, boundary)
+# ``build_answer_span`` / ``next_asked_mark`` / ``close_before`` / ``live_up_to`` live in
+# ``spans`` since #2066 (the analyser's derived spans reuse the D25 bound) — imported above.
 
 
 def save_answer(
@@ -297,15 +281,38 @@ def save_answer(
     transcript: list[TranscriptLine],
     saved_at: str | None = None,
     up_to: float | None = None,
+    *,
+    lookback_s: float = DEFAULT_ANCHOR_LOOKBACK_SECONDS,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    timeline: Timeline | None = None,
 ) -> AnswerSpan:
-    """Append a saved answer span to a question (F4 — follow-ups append, never replace).
+    """Pin the question's answer window as a saved span (F4; #2378 anchored, D25 amendment 12-08).
 
-    Raises ``KeyError`` for an unknown id. The span is built from the question's own ``asked_at``
-    mark, so several saves against the same (re-asked) question stack up as distinct spans.
+    Raises ``KeyError`` for an unknown id. The window (``spans.answer_window``) starts at the
+    interviewer line matched to the question near its first asked-mark (else that click) and is
+    auto-closed at the next matched line / asked-mark of another question; no explicit ``up_to``
+    and nothing after it = to now. **One span per window:** a save replaces the question's spans
+    that start inside the window (an earlier save of it, or one a re-ask once restarted), so a
+    re-ask or a later save EXTENDS the saved answer and never adds a second span. A span from
+    before the window (an earlier ask, an older bundle) is kept. A question never marked pins
+    from the transcript start, as before. ``timeline`` may be passed precomputed (Save all).
     """
     q = session.question(question_id)  # KeyError on unknown id
-    span = build_answer_span(transcript, q.asked_at, saved_at or now_iso(), up_to)
-    q.answers.append(span)
+    stamp = saved_at or now_iso()
+    if not question_marks(q):
+        span = build_answer_span(transcript, q.asked_at, stamp, up_to)
+        q.answers.append(span)
+        return span
+    if timeline is None:
+        timeline = build_timeline(
+            session, transcript, lookback_s=lookback_s, min_confidence=min_confidence
+        )
+    window = window_from_timeline(timeline, question_id)
+    if window is None:  # unreachable: the question carries a mark (kept total)
+        raise KeyError(question_id)
+    span = window_span(transcript, window, stamp, up_to)
+    q.asked_anchor_at = span.anchor_at
+    q.answers = [s for s in q.answers if s.t_start < window.start] + [span]
     return span
 
 
@@ -450,6 +457,29 @@ def _payload_lines(payload: dict[str, Any] | None) -> list[TranscriptLine]:
     return [from_dict(TranscriptLine, row) for row in payload.get("lines", [])]
 
 
+def _dropped_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    return (row.get("speaker"), row.get("t_start"), row.get("t_end"), row.get("text"))
+
+
+def merge_dropped(
+    existing: list[dict[str, Any]], new: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """G13: the ``dropped_silence`` record of every capture — prior file rows + this process's.
+
+    Deduped by (speaker, start, end, text) and time-ordered, so the finish and shutdown writes of
+    the same capture leave one copy of each row (idempotent like the lines, #994)."""
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for row in [*existing, *new]:
+        key = _dropped_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: (float(r.get("t_start") or 0.0), float(r.get("t_end") or 0.0)))
+    return out
+
+
 def live_stats(
     transcript: list[TranscriptLine], live: LiveCapture, base: PipelineStats | None = None
 ) -> PipelineStats:
@@ -587,7 +617,12 @@ class Cockpit:
         merged = merge_transcript_lines(existing_lines, self.transcript)
         stats = live_stats(merged, self.live, self._persist_base)
         proposals = compute_proposals(self.session, merged, self.settings, self.dismissed)
-        paths = save_transcript(self.session_dir, merged, stats, proposals)
+        # G13: the live capture's dropped silence phrases join the file's record (D18: the record
+        # sits in transcript.json, so purge removes it)
+        dropped = merge_dropped(
+            list((existing or {}).get("dropped_silence") or []), list(self.live.dropped)
+        )
+        paths = save_transcript(self.session_dir, merged, stats, proposals, dropped=dropped)
         self.transcript_saved = {
             "path": str(paths["json"]),
             "session_dir": str(self.session_dir),  # #995: the `analyse <session_dir>` target
@@ -609,17 +644,49 @@ class Cockpit:
         if self._finish_task is None or self._finish_task.done():
             self._finish_task = asyncio.create_task(self.finish_live(), name="live-finish")
 
+    def _anchor_kw(self) -> dict[str, float]:
+        """#2378: the anchor's look-back (ANSWER_ANCHOR_LOOKBACK_SECONDS) + matcher threshold."""
+        return {
+            "lookback_s": self.settings.answer_anchor_lookback_seconds,
+            "min_confidence": self.settings.matcher_min_confidence,
+        }
+
     def transition(self, question_id: str, target: str, at: float | None = None) -> Question:
-        return apply_transition(self.session, question_id, target, at)
+        """D16 transition; #2378: a NEW ask's mark records its anchor (the matched interviewer
+        line near the click, from the transcript so far; None = click fallback / not heard yet —
+        the save re-checks it). A re-ask keeps the first anchor."""
+        q = apply_transition(self.session, question_id, target, at)
+        marks = question_marks(q)
+        if q.state is QuestionState.ASKED and at is not None and marks == [at]:
+            anchor = find_anchor(
+                self.transcript, self.session.questions, question_id, at, **self._anchor_kw()
+            )
+            q.asked_anchor_at = None if anchor is None else anchor.t_start
+        return q
 
     def save_answer(self, question_id: str, up_to: float | None = None) -> AnswerSpan:
-        """Pin a span (F4). With no explicit ``up_to`` the span auto-closes at the next question's
-        asked-mark when there is one (#984), else runs to now."""
-        if up_to is None:
-            up_to = live_up_to(self.session, question_id, self.transcript)
-        span = save_answer(self.session, question_id, self.transcript, up_to=up_to)
+        """Pin a span (F4). With no explicit ``up_to`` the anchored window (#2378) auto-closes at
+        the next matched line / asked-mark of another question (#984, D25), else runs to now."""
+        span = save_answer(
+            self.session, question_id, self.transcript, up_to=up_to, **self._anchor_kw()
+        )
         self.persist()
         return span
+
+    def save_unsaved(self) -> list[tuple[str, AnswerSpan]]:
+        """#2066 "Save all unsaved": one ordinary save (``save_answer``, the anchored D25 window)
+        per asked-but-unsaved question, in asked-mark order; persisted once. Raises
+        ``LookupError`` when nothing is waiting — the click is then refused, nothing changes."""
+        todo = unsaved_asked(self.session)
+        if not todo:
+            raise LookupError("no asked question is waiting for a saved answer")
+        timeline = build_timeline(self.session, self.transcript, **self._anchor_kw())
+        out: list[tuple[str, AnswerSpan]] = []
+        for q in todo:
+            span = save_answer(self.session, q.id, self.transcript, timeline=timeline)
+            out.append((q.id, span))
+        self.persist()
+        return out
 
     def set_notes(self, question_id: str, notes: str) -> Question:
         q = set_notes(self.session, question_id, notes)
@@ -741,6 +808,26 @@ async def _provider_or_close(ws: WebSocket, live: LiveCapture) -> bool:
             logger.info("dropped %d /audio message(s) sent before 'ready' (protocol)", dropped)
 
 
+def home_links(home: str | None, session_dir: Path | None, job_title: str) -> dict[str, Any]:
+    """W6a (#2371): the cockpit's way back — ``home`` is the workspace home that spawned this
+    cockpit (``procs.HOME_URL_ENV``, already checked to be a loopback origin). The job link is
+    given only when the bundle sits in a workspace job (``jobs/<job>/interviews/<name>/``, D28);
+    it opens the job page at this interview. No home (``serve <folder>`` by hand) → no links."""
+    out: dict[str, Any] = {"workspace": None, "job": None, "job_title": job_title}
+    if not home:
+        return out
+    out["workspace"] = home + "/"
+    if session_dir is not None and session_dir.parent.name == "interviews":
+        job_dir = session_dir.parent.parent
+        try:
+            slug, name = check_session_id(job_dir.name), check_session_id(session_dir.name)
+        except BadSessionId:
+            return out
+        if (job_dir / "job.json").is_file():
+            out["job"] = f"{home}/job/{slug}?iv={name}"
+    return out
+
+
 def create_app(
     settings: Settings,
     session: Session,
@@ -748,6 +835,7 @@ def create_app(
     session_dir: Path | None = None,
     stt_provider: SttProvider | None = None,
     vad: object | None = None,
+    home_url: str | None = None,
 ) -> FastAPI:
     """Build the loopback cockpit app for one session bundle. No server is started here (MOD).
 
@@ -756,6 +844,8 @@ def create_app(
     ``stt_provider`` / ``vad`` are injection points for the live path (M4): tests pass a stub
     provider and an always-on VAD so ``ws:/audio`` is exercised with no model and no GPU; the app
     defaults to ``build_stt_provider(settings, session)`` built lazily on the first audio socket.
+    ``home_url`` (W6a): the workspace home this cockpit was opened from (``GET /nav``); None for
+    a cockpit started standalone — the page then shows no link back.
     """
 
     @asynccontextmanager
@@ -790,7 +880,14 @@ def create_app(
     )
 
     def _provider_factory() -> SttProvider:
-        return stt_provider if stt_provider is not None else build_stt_provider(settings, session)
+        if stt_provider is not None:
+            return stt_provider
+        # W3b: the live STT asks for ITS feature's route (stt_live); a cloud route without an
+        # OpenAI-compatible key is refused here, never run locally instead
+        problem = route_problem(settings, "stt_live")
+        if problem:
+            raise ValueError(problem)
+        return build_stt_provider(settings_for(settings, "stt_live"), session)
 
     def _prior_clock_base() -> float:
         """#1003: start this process's live clock after any capture already saved in the bundle.
@@ -847,6 +944,11 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         return HTMLResponse(COCKPIT_HTML.read_text(encoding="utf-8"))
+
+    @app.get("/nav")
+    async def nav() -> Any:
+        # W6a (#2371): not consent-gated — URLs and the job title only, no candidate data
+        return home_links(home_url, session_dir, session.job.title)
 
     @app.get("/session")
     async def get_session() -> Any:
@@ -916,6 +1018,23 @@ def create_app(
         return {
             "question": question_view(q, session.languages),
             "saved": answer_span_view(span),
+        }
+
+    @app.post("/answers/save-unsaved")
+    async def save_unsaved_route(request: Request) -> Any:
+        """#2066 "Save all unsaved (N)": the click saves every asked-but-unsaved question through
+        the ordinary save path (D25 auto-close per question). Refused (409) when none is waiting."""
+        gate = _consent_gate()
+        if gate is not None:
+            return gate
+        try:
+            saved = cockpit.save_unsaved()
+        except LookupError as e:
+            return _refusal(request, 409, str(e.args[0]))
+        await cockpit.broadcast(cockpit.snapshot())
+        return {
+            "saved": [{"question_id": qid, **answer_span_view(span)} for qid, span in saved],
+            "counts": session.counts(),
         }
 
     @app.post("/question/{question_id}/notes")
@@ -1173,7 +1292,14 @@ def serve(
         if session_dir is not None:
             session_lock.acquire(session_dir)
         try:
-            app = create_app(settings, session, replay_events, session_dir=session_dir)
+            app = create_app(
+                settings,
+                session,
+                replay_events,
+                session_dir=session_dir,
+                # W6a: set by the workspace that spawned this cockpit; absent when run by hand
+                home_url=procs.parse_home_url(os.environ.get(procs.HOME_URL_ENV)),
+            )
             uvicorn.run(
                 app,
                 host=settings.host,

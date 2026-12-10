@@ -104,6 +104,7 @@ def good_reply() -> dict:
         "questions": [
             {
                 "id": "q1",
+                "kind": "experience",  # #2373: a model draft must type every question
                 "text": {"pl": "Opowiedz o swoim projekcie w Pythonie.", "en": "Tell me about…"},
                 "intent": "Python depth",
                 "expected_signals": ["concrete project", "own role"],
@@ -112,6 +113,7 @@ def good_reply() -> dict:
             },
             {
                 "id": "q2",
+                "kind": "technical",
                 "text": {"pl": "Jak optymalizujesz zapytania?", "en": "How do you tune queries?"},
                 "intent": "SQL",
                 "expected_signals": ["EXPLAIN", "indexes"],
@@ -120,6 +122,7 @@ def good_reply() -> dict:
             },
             {
                 "id": "q3",
+                "kind": "experience",
                 "text": {"pl": "Opisz swój typowy dzień po angielsku.", "en": "Describe a day."},
                 "intent": "hear English",
                 "expected_signals": ["fluency"],
@@ -138,6 +141,15 @@ def good_reply() -> dict:
                 {"name": "close", "minutes": 4, "question_ids": []},
             ],
         },
+    }
+
+
+def review_reply(*items: tuple[str, str]) -> dict:
+    """W4b: a PL review pass reply — same ids and kinds, a formal Polish wording each."""
+    return {
+        "questions": [
+            {"id": qid, "kind": kind, "pl": f"Proszę opisać ({qid})."} for qid, kind in items
+        ]
     }
 
 
@@ -512,7 +524,10 @@ def test_cli_generate_show_accept_tailor(tmp_path: Path, monkeypatch) -> None:
     offer.write_text(OFFER, encoding="utf-8")
     cv = tmp_path / "cv.md"
     cv.write_text(CV, encoding="utf-8")
-    chat = StubChat(good_reply(), _cv_reply())
+    # W4b: a Polish job → each draft gets the PL review pass (same model, the next queued reply)
+    job_review = review_reply(("q1", "experience"), ("q2", "technical"), ("q3", "experience"))
+    cv_review = review_reply(*[(f"cv{i}", "experience") for i in (1, 2, 3)])
+    chat = StubChat(good_reply(), job_review, _cv_reply(), cv_review)
     monkeypatch.setattr("recruiter_copilot.llm.build_chat_provider", lambda settings: chat)
 
     rc, text = _run(
@@ -535,6 +550,9 @@ def test_cli_generate_show_accept_tailor(tmp_path: Path, monkeypatch) -> None:
     rc, text = _run("job", "generate", "backend-developer", root=root, env_file=env)
     assert rc == 0 and "PENDING draft" in text and "r1 [must w=3]" in text
     assert "!! api profile" not in text  # local profile: no SI1 egress line
+    assert "Polish review on this machine" in text and "Proszę opisać (q1)" in text
+    draft = prep.load_draft(job)
+    assert draft.pl_register == "formal" and draft.pl_review.ran and not draft.pl_review.fell_back
     rc, text = _run("job", "draft", "show", "backend-developer", root=root, env_file=env)
     assert rc == 0 and "language check 6 min: q3" in text
     rc, text = _run("job", "accept", "backend-developer", root=root, env_file=env)
@@ -559,6 +577,8 @@ def test_cli_generate_show_accept_tailor(tmp_path: Path, monkeypatch) -> None:
     bundle = job / "interviews" / "2026-12-04_synthetic-candidate"
     rc, text = _run("interview", "tailor", str(bundle), root=root, env_file=env)
     assert rc == 0 and "cv_quote not found in the CV" in text and "PENDING" in text
+    assert "Proszę opisać (cv2)" in text and prep.load_cv_draft(bundle).pl_review.ran
+    assert chat.replies == []  # draft, review, CV draft, review — nothing else was sent
     rc, text = _run("interview", "accept-tailored", str(bundle), root=root, env_file=env)
     assert rc == 0 and "added 3 cv_tailored question(s)" in text
 
@@ -622,6 +642,7 @@ def _stray_reply() -> dict:
     reply["questions"].append(
         {
             "id": "q4",
+            "kind": "experience",
             "text": {"pl": "Opowiedz o pracy z Kafką.", "en": "Tell me about your Kafka work."},
             "intent": "Kafka",
             "expected_signals": ["topics"],
@@ -634,7 +655,8 @@ def _stray_reply() -> dict:
 
 
 def test_model_draft_moves_a_non_language_question_out_of_language_check(job_dir: Path) -> None:
-    draft = prep.draft_job_prep(job_dir, StubChat(_stray_reply()))
+    # the fixture's wordings use 'ty': informal keeps W4b's register note out of this check
+    draft = prep.draft_job_prep(job_dir, StubChat(_stray_reply()), register="informal")
     sections = {s.name: s for s in draft.plan.sections}
     assert sections["language check"].question_ids == ["q3"]
     assert sections["technical"].question_ids == ["q2", "q4"]  # no shared requirement → technical
@@ -693,7 +715,7 @@ def test_edited_draft_keeps_the_recruiters_arrangement_with_a_warning(
 def test_unprobed_must_requirement_is_reported_without_a_model_call(job_dir: Path) -> None:
     reply = good_reply()
     reply["questions"][1]["requirement_ids"] = []  # r2 (must) is now probed by no question
-    draft = prep.draft_job_prep(job_dir, StubChat(reply))
+    draft = prep.draft_job_prep(job_dir, StubChat(reply), register="informal")  # 'ty' fixture
     assert draft.unprobed_musts == ["r2"] and draft.stats.calls == 1  # r4 is 'nice': not listed
     assert draft.warnings == [
         "Must requirements that no question checks: r2 — tick them under 'Requirements it probes' "
@@ -706,11 +728,14 @@ def test_unprobed_must_requirement_is_reported_without_a_model_call(job_dir: Pat
     assert draft.stats.call_input_tokens == [100]
 
 
-def test_prompt_lines_past_experience_open_questions_links_and_ty_form() -> None:
+def test_prompt_lines_past_experience_open_questions_links_and_register() -> None:
     p = prep.build_prep_prompt("Dev", OFFER, ["pl", "en"], 45, 8, "en")
     assert "PAST" in p and "never a hypothetical" in p and "'Czy'" in p
     assert "Every 'must' requirement is probed" in p and "directly asks about" in p
-    assert "addressing the candidate as 'ty'" in p and "(q1 to q8)" in p
+    # W4b (#2374): formal Pan/Pani by default (was: always 'ty'); informal keeps 'ty'
+    assert "FORMAL register" in p and "Never the informal 'ty'" in p and "(q1 to q8)" in p
+    informal = prep.build_prep_prompt("Dev", OFFER, ["pl", "en"], 45, 8, "en", register="informal")
+    assert "addressing the candidate as 'ty'" in informal and "FORMAL" not in informal
     assert "language check, candidate questions" in p
     assert "ONLY the questions with assesses_language=true" in p
     en = prep.build_prep_prompt("Dev", OFFER, ["en"], 45, 8, None)
@@ -840,11 +865,16 @@ def test_model_draft_gets_missing_nice_requirements_from_the_offer(tmp_path: Pat
             {"id": "r2", "text": "dbt", "kind": "nice", "weight": 1, "source_quote": "dbt"},
         ],
         "questions": [
-            {"id": qid, "text": {"en": f"Tell me about {about}."}, "requirement_ids": links}
-            for qid, about, links in [
-                ("q1", "a SQL query you tuned", ["r1"]),
-                ("q2", "a Terraform module you wrote", []),
-                ("q3", "a data quality check", []),
+            {
+                "id": qid,
+                "kind": kind,  # #2373
+                "text": {"en": f"Tell me about {about}."},
+                "requirement_ids": links,
+            }
+            for qid, kind, about, links in [
+                ("q1", "experience", "a SQL query you tuned", ["r1"]),
+                ("q2", "technical", "a Terraform module you wrote", []),
+                ("q3", "knowledge", "a data quality check", []),
             ]
         ],
         "plan": {

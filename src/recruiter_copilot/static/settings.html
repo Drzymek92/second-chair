@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="sp.doc_title">Second Chair settings</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/workspace.css">
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/workspace.js"></script>
+</head>
+<body>
+<div id="topbar" data-topbar="settings"></div>
+<header class="top">
+  <h1 data-i18n="sp.h1">Settings</h1>
+  <div class="toolbar" id="display-host"></div>
+</header>
+<main class="page">
+  <p class="status err" id="page-status" role="alert" hidden></p>
+  <!-- #2372: the key is never in this page: the inputs start empty, a save empties them again,
+       and /api/settings answers only "set" + where it came from (env | memory | remembered). -->
+  <form id="settings-form" autocomplete="off" novalidate>
+    <div class="cols">
+      <section class="card" aria-labelledby="keys-h">
+        <h2 id="keys-h" data-i18n="sp.keys_h">API keys</h2>
+        <p class="muted" data-i18n="sp.keys_lead">Only needed to draft interview prep with a cloud provider.</p>
+        <div class="key-block" data-provider="anthropic">
+          <label for="key-anthropic" data-i18n="sp.key_anthropic">Anthropic API key</label>
+          <div class="key-row">
+            <input type="password" id="key-anthropic" autocomplete="off" spellcheck="false"
+              autocapitalize="off" maxlength="512" aria-describedby="state-anthropic remember-help"
+              data-i18n-attr="placeholder=sp.key_ph_new" placeholder="Paste a key">
+            <button type="button" class="small danger" data-forget="anthropic" data-i18n="sp.forget">Forget</button>
+          </div>
+          <label class="inline"><input type="checkbox" id="remember-anthropic"> <span data-i18n="sp.remember">Remember on this machine</span></label>
+          <p class="key-state muted" id="state-anthropic" role="status"></p>
+        </div>
+        <div class="key-block" data-provider="openai">
+          <label for="key-openai" data-i18n="sp.key_openai">OpenAI API key</label>
+          <div class="key-row">
+            <input type="password" id="key-openai" autocomplete="off" spellcheck="false"
+              autocapitalize="off" maxlength="512" aria-describedby="state-openai remember-help"
+              data-i18n-attr="placeholder=sp.key_ph_new" placeholder="Paste a key">
+            <button type="button" class="small danger" data-forget="openai" data-i18n="sp.forget">Forget</button>
+          </div>
+          <label class="inline"><input type="checkbox" id="remember-openai"> <span data-i18n="sp.remember">Remember on this machine</span></label>
+          <p class="key-state muted" id="state-openai" role="status"></p>
+        </div>
+        <p class="muted path-note" id="remember-help"></p>
+      </section>
+      <div class="stack">
+        <section class="card" aria-labelledby="prefs-h">
+          <h2 id="prefs-h" data-i18n="sp.prefs_h">Interview defaults</h2>
+          <div class="field">
+            <label for="interviewer" data-i18n="sp.interviewer">Interviewer name</label>
+            <input type="text" id="interviewer" maxlength="200" aria-describedby="interviewer-help interviewer-lock">
+            <p class="muted" id="interviewer-help" data-i18n="sp.interviewer_help">Fills in “Who informed the candidate” on the consent forms while that field is empty.</p>
+            <p class="lock muted" id="interviewer-lock" hidden></p>
+          </div>
+          <fieldset aria-describedby="langs-help langs-lock">
+            <legend data-i18n="sp.langs">Default session languages</legend>
+            <div class="row">
+              <div class="field narrow">
+                <label for="sp-primary" data-i18n="lang.main">Main language</label>
+                <select id="sp-primary"></select>
+              </div>
+              <div class="field narrow">
+                <label for="sp-secondary" data-i18n="lang.second">Second language</label>
+                <select id="sp-secondary"></select>
+              </div>
+              <div class="field narrow">
+                <label for="sp-assess" data-i18n="lang.assess">Assessed language</label>
+                <select id="sp-assess"></select>
+              </div>
+            </div>
+            <p class="muted" id="langs-help" data-i18n="sp.langs_help">The New job form starts with these.</p>
+            <p class="lock muted" id="langs-lock" hidden></p>
+          </fieldset>
+          <div class="field">
+            <label class="inline"><input type="checkbox" id="keep-audio" aria-describedby="keep-audio-help keep-audio-lock"> <span data-i18n="sp.keep_audio">Keep the call audio</span></label>
+            <p class="muted" id="keep-audio-help" data-i18n="sp.keep_audio_help">Saved as a WAV file in the interview folder.</p>
+            <p class="lock muted" id="keep-audio-lock" hidden></p>
+          </div>
+          <div class="field ui-lang">
+            <label for="sp-ui-lang" data-i18n="sp.ui_lang">Interface language</label>
+            <select id="sp-ui-lang" aria-describedby="ui-lang-help"></select>
+            <p class="muted" id="ui-lang-help" data-i18n="sp.ui_lang_help">The same choice as Display → Language.</p>
+          </div>
+        </section>
+        <!-- W4b (#2374): questions in PL — register + the PL review pass (the pl_wording row) -->
+        <section class="card" aria-labelledby="pl-h">
+          <h2 id="pl-h" data-i18n="sp.pl_h">Questions in PL</h2>
+          <fieldset aria-describedby="pl-register-help pl-register-lock">
+            <legend data-i18n="sp.pl_register">How PL questions address the candidate</legend>
+            <label class="inline"><input type="radio" name="pl-register" value="formal"> <span data-i18n="sp.pl_register.formal">Formal</span></label>
+            <label class="inline"><input type="radio" name="pl-register" value="informal"> <span data-i18n="sp.pl_register.informal">Informal</span></label>
+            <p class="muted" id="pl-register-help" data-i18n="sp.pl_register_help">Both avoid gendered forms.</p>
+            <p class="lock muted" id="pl-register-lock" hidden></p>
+          </fieldset>
+          <div class="field">
+            <label class="inline"><input type="checkbox" id="pl-review" aria-describedby="pl-review-help pl-review-lock"> <span data-i18n="sp.pl_review">Review the PL wording</span></label>
+            <p class="muted" id="pl-review-help" data-i18n="sp.pl_review_help">One more model call per draft.</p>
+            <p class="lock muted" id="pl-review-lock" hidden></p>
+          </div>
+        </section>
+      </div>
+    </div>
+    <!-- W3b (#2383 run modes + #2370 model picker): ONE table, one row per feature -->
+    <section class="card runs-card" aria-labelledby="runs-h">
+      <h2 id="runs-h" data-i18n="sp.runs_h">How it runs</h2>
+      <p class="muted" data-i18n="sp.runs_lead">Where each feature runs, and with which model.</p>
+      <fieldset class="run-mode" id="mode-set" aria-describedby="mode-lock">
+        <legend data-i18n="sp.mode">Run mode</legend>
+        <label class="inline"><input type="radio" name="run-mode" value="local"> <span><strong data-i18n="sp.mode.local">Local only</strong> <span class="muted" data-i18n="sp.mode.local_help">Nothing leaves this machine.</span></span></label>
+        <label class="inline"><input type="radio" name="run-mode" value="mix"> <span><strong data-i18n="sp.mode.mix">Mix</strong> <span class="muted" data-i18n="sp.mode.mix_help">Choose per feature.</span></span></label>
+        <label class="inline"><input type="radio" name="run-mode" value="cloud"> <span><strong data-i18n="sp.mode.cloud">Cloud only</strong> <span class="muted" data-i18n="sp.mode.cloud_help">Every feature in the cloud.</span></span></label>
+      </fieldset>
+      <p class="lock muted" id="mode-lock" hidden></p>
+      <p class="si1" id="runs-si1" role="note" hidden></p>
+      <p class="muted" id="cloud-off" data-i18n="sp.cloud_off" hidden>Cloud choices are off in Local only mode.</p>
+      <p class="status warn" id="stt-anthropic-only" role="note" data-i18n="sp.stt_anthropic_only" hidden>Cloud transcription needs an OpenAI-compatible key.</p>
+      <table class="routes" id="routes">
+        <thead>
+          <tr><th scope="col" data-i18n="sp.col_feature">Feature</th><th scope="col" data-i18n="sp.col_backend">Runs on</th><th scope="col" data-i18n="sp.col_model">Model</th></tr>
+        </thead>
+        <tbody id="routes-body"></tbody>
+      </table>
+      <p class="muted" data-i18n="sp.info_pack">Info-pack answers: on this machine, no model.</p>
+      <p class="muted" id="models-note" role="status"></p>
+      <p class="muted" data-i18n="sp.runs_locked_help">A value set on the command line or in the environment is shown locked.</p>
+    </section>
+    <div class="actions">
+      <button type="submit" class="primary" id="save" data-i18n="sp.save">Save settings</button>
+    </div>
+    <p class="status" id="save-status" role="status"></p>
+    <p class="muted path-note" id="config-note"></p>
+  </form>
+</main>
+<script>
+"use strict";
+window.scI18n.apply();
+let SV = null;  // the last GET/PUT /api/settings reply (never holds a key)
+const PROVIDERS = ["anthropic", "openai"];
+const SP = {
+  primary: document.getElementById("sp-primary"),
+  secondary: document.getElementById("sp-secondary"),
+  assess: document.getElementById("sp-assess"),
+};
+
+function lockText(field) {
+  return field.locked ? t(field.source === "cli" ? "sp.locked.cli" : "sp.locked.env") : "";
+}
+function showLock(id, field) {
+  const el = document.getElementById(id);
+  el.hidden = !field.locked;
+  el.textContent = lockText(field);
+}
+
+function renderKeys() {
+  PROVIDERS.forEach((p) => {
+    const k = SV.keys[p];
+    const input = document.getElementById("key-" + p);
+    const tick = document.getElementById("remember-" + p);
+    const forget = document.querySelector('[data-forget="' + CSS.escape(p) + '"]');
+    const env = k.source === "env";
+    input.disabled = env;
+    tick.disabled = env;
+    tick.checked = k.remembered;
+    forget.disabled = !(k.source === "memory" || k.source === "remembered");
+    input.placeholder = t(k.set ? "sp.key_ph_set" : "sp.key_ph_new");
+    const state = document.getElementById("state-" + p);
+    state.textContent = t("sp.key_state." + (k.source || "none"), { var: k.env_var });
+  });
+  document.getElementById("remember-help").textContent =
+    t("sp.remember_help", { path: SV.config_dir + "/keys.json" });
+}
+
+function renderFields() {
+  const f = SV.fields;
+  const name = document.getElementById("interviewer");
+  name.value = f.interviewer_name.value;
+  name.disabled = f.interviewer_name.locked;
+  showLock("interviewer-lock", f.interviewer_name);
+  fillLanguageSelects(SP.primary, SP.secondary, SP.assess, f.default_languages.value);
+  [SP.primary, SP.secondary, SP.assess].forEach((el) => { el.disabled = f.default_languages.locked; });
+  showLock("langs-lock", f.default_languages);
+  const audio = document.getElementById("keep-audio");
+  audio.checked = !!f.keep_audio.value;
+  audio.disabled = f.keep_audio.locked;
+  showLock("keep-audio-lock", f.keep_audio);
+  // W4b (#2374): the PL register + the PL review pass
+  document.querySelectorAll('input[name="pl-register"]').forEach((el) => {
+    el.checked = el.value === f.pl_register.value;
+    el.disabled = f.pl_register.locked;
+  });
+  showLock("pl-register-lock", f.pl_register);
+  const review = document.getElementById("pl-review");
+  review.checked = !!f.pl_review.value;
+  review.disabled = f.pl_review.locked;
+  showLock("pl-review-lock", f.pl_review);
+}
+
+function renderUiLang() {
+  const sel = document.getElementById("sp-ui-lang");
+  sel.innerHTML = window.scI18n.LANGS.map((l) =>
+    '<option value="' + escapeHtml(l) + '"' + (l === window.scI18n.lang ? " selected" : "") + '>' +
+    escapeHtml(t("ui_lang." + l)) + '</option>').join("");
+}
+
+// ── W3b: the run-mode table (#2383) + the model picker (#2370) ──
+let MODELS = null;  // GET /api/settings/models: options, sizes, windows, warnings (no cloud call)
+let DRAFT = null;   // the table as edited, before Save: {mode, rows: {name: {backend, models}}}
+const OTHER = "__other__";
+
+function fmtSize(mib) {
+  if (mib === null || mib === undefined) return "";
+  return mib >= 1024 ? (mib / 1024).toFixed(1) + " GB" : Math.round(mib) + " MB";
+}
+function fmtNum(n) { return Number(n).toLocaleString(window.scI18n.lang); }
+
+function draftFromServer() {
+  const rows = {};
+  SV.runs.features.forEach((f) => {
+    rows[f.name] = { backend: f.backend, models: { local: f.models.local.value, cloud: f.models.cloud.value } };
+  });
+  return { mode: SV.runs.mode, rows: rows };
+}
+
+function shownBackend(row) {
+  if (DRAFT.mode === "local" || DRAFT.mode === "cloud") return DRAFT.mode;
+  return DRAFT.rows[row.name].backend;
+}
+
+function modelOptions(row, backend) {
+  const M = MODELS || { local_chat: [], local_stt: [], cloud_chat: {}, cloud_stt: [] };
+  if (backend === "local" && row.kind === "chat") {
+    return M.local_chat.map((m) => ({ value: m.name, info: m,
+      label: m.installed === false ? t("sp.model_not_installed", { model: m.name }) : m.name }));
+  }
+  if (backend === "local") return M.local_stt.map((m) => ({ value: m.name, label: m.name, info: m }));
+  if (row.kind === "stt") return M.cloud_stt.map((m) => ({ value: m.value, label: m.value, info: m }));
+  const out = [];
+  Object.keys(M.cloud_chat).forEach((p) => M.cloud_chat[p].forEach((m) =>
+    out.push({ value: m.value, label: m.value, info: m })));
+  return out;
+}
+
+function metaText(row, backend, value) {
+  const opt = modelOptions(row, backend).find((o) => o.value === value);
+  const info = opt ? opt.info : null;
+  const parts = [];
+  if (backend === "cloud") {
+    parts.push(t("sp.meta.size_cloud"));
+    if (row.kind === "stt") parts.push(t("sp.meta.audio_window"));
+    else parts.push(info && info.window ? t("sp.meta.window", { n: fmtNum(info.window) }) : t("sp.meta.window_unknown"));
+  } else if (row.kind === "stt") {
+    if (info) {
+      parts.push(t("sp.meta.size", { size: fmtSize(info.size_mib) }));
+      parts.push(t("sp.meta.gpu", { size: fmtSize(info.vram_mib) }));
+    }
+    parts.push(t("sp.meta.audio_window"));
+  } else {
+    parts.push(info && info.size_mib ? t("sp.meta.size", { size: fmtSize(info.size_mib) }) : t("sp.meta.size_unknown"));
+    if (info && info.window) {
+      const key = info.window_source === "baked" ? "sp.meta.window_baked" : "sp.meta.window_default";
+      parts.push(t(key, { n: fmtNum(info.window) }));
+    } else parts.push(t("sp.meta.window_unknown"));
+  }
+  return parts.join(" · ");
+}
+
+function warnText(w) {
+  if (w.code === "vram") return t("sp.warn.vram", { model: w.model, need: fmtSize(w.need), free: fmtSize(w.free) });
+  if (w.code === "window") return t("sp.warn.window", { model: w.model, window: fmtNum(w.window), min: fmtNum(w.min) });
+  if (w.code === "window_unknown") return t("sp.warn.window_unknown", { model: w.model });
+  return t("sp.warn.second_model", { model: w.model, analysis: w.analysis_model });
+}
+
+function rowHtml(row) {
+  const name = row.name;
+  const label = t("feature." + name);
+  const backend = shownBackend(row);
+  const mode = DRAFT.mode;
+  const beLocked = row.backend_locked || SV.runs.mode_locked;
+  const cell = row.models[backend];
+  const value = DRAFT.rows[name].models[backend];
+  const opts = modelOptions(row, backend);
+  if (value && !opts.some((o) => o.value === value)) opts.unshift({ value: value, label: value });
+  const custom = DRAFT.rows[name].custom === backend;
+  const optHtml = opts.map((o) => '<option value="' + escapeHtml(o.value) + '"' +
+    (!custom && o.value === value ? " selected" : "") + '>' + escapeHtml(o.label) + '</option>').join("") +
+    (backend === "cloud" ? '<option value="' + escapeHtml(OTHER) + '"' + (custom ? " selected" : "") + '>' + escapeHtml(t("sp.model_other")) + '</option>' : "");
+  // warnings are the server's, for the SAVED route: shown while the row still matches it
+  const saved = backend === row.backend && value === row.models[backend].value;
+  const warns = saved && MODELS && MODELS.warnings[name]
+    ? MODELS.warnings[name].filter((w) => w.code !== "vram_unknown") : [];
+  const lang = window.scI18n.lang;
+  const problem = row.problems ? row.problems[lang] || row.problems.en : "";
+  const lockB = beLocked ? lockText({ locked: true, source: SV.runs.mode_locked ? SV.runs.mode_source : row.backend_source }) : "";
+  const lockM = cell.locked ? lockText(cell) : "";
+  return '<tr data-feature="' + escapeHtml(name) + '" data-backend-shown="' + escapeHtml(backend) + '">' +
+    '<th scope="row"><span class="cell-label" aria-hidden="true">' + escapeHtml(t("sp.col_feature")) + '</span>' +
+      '<span class="feat">' + escapeHtml(label) + '</span>' +
+      (row.in_use ? "" : '<span class="muted feat-note">' + escapeHtml(t("sp.unused")) + '</span>') +
+      (problem ? '<span class="status err feat-note" role="alert">' + escapeHtml(problem) + '</span>' : "") + '</th>' +
+    '<td><span class="cell-label" aria-hidden="true">' + escapeHtml(t("sp.col_backend")) + '</span>' +
+      '<select id="be-' + escapeHtml(name) + '" data-backend="' + escapeHtml(name) + '" aria-label="' +
+      escapeHtml(t("sp.backend_label", { feature: label })) + '"' + (mode !== "mix" || beLocked ? " disabled" : "") + '>' +
+      '<option value="local"' + (backend === "local" ? " selected" : "") + '>' + escapeHtml(t("sp.backend.local")) + '</option>' +
+      '<option value="cloud"' + (backend === "cloud" ? " selected" : "") + (mode === "local" ? " disabled" : "") + '>' +
+      escapeHtml(t("sp.backend.cloud")) + '</option></select>' +
+      (lockB ? '<p class="lock muted">' + escapeHtml(lockB) + '</p>' : "") + '</td>' +
+    '<td><span class="cell-label" aria-hidden="true">' + escapeHtml(t("sp.col_model")) + '</span>' +
+      '<select id="mo-' + escapeHtml(name) + '" data-model="' + escapeHtml(name) + '" aria-label="' +
+      escapeHtml(t("sp.model_label", { feature: label })) + '"' + (cell.locked ? " disabled" : "") + '>' + optHtml + '</select>' +
+      '<input type="text" id="mc-' + escapeHtml(name) + '" data-model-custom="' + escapeHtml(name) + '" maxlength="200"' +
+      ' spellcheck="false" autocapitalize="off" aria-label="' + escapeHtml(t("sp.model_custom_label", { feature: label })) + '"' +
+      ' placeholder="' + escapeHtml(t(row.kind === "stt" ? "sp.model_custom_ph_stt" : "sp.model_custom_ph")) + '"' +
+      (custom ? ' value="' + escapeHtml(value || "") + '"' : " hidden") + '>' +
+      '<p class="muted model-meta">' + escapeHtml(metaText(row, backend, value)) + '</p>' +
+      (lockM ? '<p class="lock muted">' + escapeHtml(lockM) + '</p>' : "") +
+      (warns.length ? '<ul class="route-warn">' + warns.map((w) => '<li>' + escapeHtml(warnText(w)) + '</li>').join("") + '</ul>' : "") +
+    '</td></tr>';
+}
+
+function renderRuns() {
+  const r = SV.runs;
+  if (!DRAFT) DRAFT = draftFromServer();
+  document.querySelectorAll('input[name="run-mode"]').forEach((el) => {
+    el.checked = el.value === DRAFT.mode;
+    el.disabled = r.mode_locked;
+  });
+  const lock = document.getElementById("mode-lock");
+  lock.hidden = !r.mode_locked;
+  lock.textContent = r.mode_locked ? lockText({ locked: true, source: r.mode_source }) : "";
+  const si1 = document.getElementById("runs-si1");
+  const line = (r.lines && (r.lines[window.scI18n.lang] || r.lines.en)) || "";
+  si1.hidden = !line;
+  si1.textContent = line;
+  document.getElementById("cloud-off").hidden = DRAFT.mode !== "local";
+  document.getElementById("stt-anthropic-only").hidden = !r.stt_anthropic_only;
+  document.getElementById("routes-body").innerHTML = r.features.map(rowHtml).join("");
+  const note = document.getElementById("models-note");
+  if (!MODELS) note.textContent = t("sp.models_loading");
+  else {
+    const parts = [];
+    if (!MODELS.ollama_answered) parts.push(t("sp.ollama_down"));
+    parts.push(MODELS.vram_free_mib === null ? t("sp.vram_free_unknown") : t("sp.vram_free", { free: fmtSize(MODELS.vram_free_mib) }));
+    note.textContent = parts.join(" ");
+  }
+  document.getElementById("config-note").textContent = t("sp.config_note", { path: SV.config_dir });
+}
+
+async function loadModels() {
+  try {
+    MODELS = await api("GET", "/api/settings/models");
+  } catch (e) {
+    MODELS = null;
+  }
+  if (SV) renderRuns();
+}
+
+function runsPayload() {
+  const r = SV.runs;
+  const out = { features: {} };
+  if (!r.mode_locked) out.mode = DRAFT.mode;
+  r.features.forEach((row) => {
+    const backend = shownBackend(row);
+    const f = { backend: backend };
+    // only a model the recruiter changed: an untouched row keeps following today's default
+    const model = DRAFT.rows[row.name].models[backend] || "";
+    if (!row.models[backend].locked && model && model !== row.models[backend].value) f.model = model;
+    out.features[row.name] = f;
+  });
+  return out;
+}
+
+function renderAll(keepFields) {
+  if (!SV) return;
+  renderKeys();
+  if (!keepFields) renderFields();
+  renderRuns();
+  renderUiLang();
+}
+
+async function refresh() {
+  try {
+    SV = await api("GET", "/api/settings");
+  } catch (e) {
+    const st = document.getElementById("page-status");
+    st.hidden = false;
+    st.textContent = errText(e);
+    return;
+  }
+  setLanguageList(SV.languages);
+  renderAll(false);
+}
+
+// what Save sends: the unlocked fields, a typed key (with its tick), or a changed tick alone
+function payload() {
+  const body = { fields: {}, keys: {} };
+  const f = SV.fields;
+  if (!f.interviewer_name.locked) body.fields.interviewer_name = document.getElementById("interviewer").value;
+  if (!f.default_languages.locked) {
+    body.fields.default_languages = {
+      primary: SP.primary.value, secondary: SP.secondary.value, assess_language: SP.assess.value,
+    };
+  }
+  if (!f.keep_audio.locked) body.fields.keep_audio = document.getElementById("keep-audio").checked;
+  if (!f.pl_register.locked) {  // W4b (#2374)
+    const reg = document.querySelector('input[name="pl-register"]:checked');
+    if (reg) body.fields.pl_register = reg.value;
+  }
+  if (!f.pl_review.locked) body.fields.pl_review = document.getElementById("pl-review").checked;
+  body.runs = runsPayload();
+  PROVIDERS.forEach((p) => {
+    const k = SV.keys[p];
+    if (k.source === "env") return;
+    const value = document.getElementById("key-" + p).value.trim();
+    const remember = document.getElementById("remember-" + p).checked;
+    if (value) body.keys[p] = { value: value, remember: remember };
+    else if (k.set && remember !== k.remembered) body.keys[p] = { remember: remember };
+  });
+  return body;
+}
+
+function clearKeyInputs() {
+  // never echo a key back: the inputs are emptied whatever the outcome
+  PROVIDERS.forEach((p) => { document.getElementById("key-" + p).value = ""; });
+}
+
+bindLanguageSelects(SP.primary, SP.secondary, SP.assess);
+
+document.getElementById("settings-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!SV) return;
+  const st = document.getElementById("save-status");
+  const btn = document.getElementById("save");
+  setStatus(st, "busy", t("sp.saving"));
+  btn.disabled = true;
+  const body = payload();
+  clearKeyInputs();
+  try {
+    SV = await api("PUT", "/api/settings", body);
+    DRAFT = null;  // the saved table is the new starting point
+    renderAll(false);
+    setStatus(st, "ok", t("common.saved"));
+    loadModels();  // the warnings follow the saved routes
+  } catch (e) {
+    setStatus(st, "err", errText(e));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("settings-form").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-forget]");
+  if (!b || b.disabled) return;
+  const p = b.dataset.forget;
+  const ok = await confirmDialog(t("sp.forget_title"), t("sp.forget_body"), t("sp.forget_confirm"),
+    t("sp.key_" + (p === "openai" ? "openai" : "anthropic")));
+  if (!ok) return;
+  const st = document.getElementById("save-status");
+  document.getElementById("key-" + p).value = "";
+  try {
+    SV = await api("DELETE", "/api/settings/keys/" + encodeURIComponent(p));
+    DRAFT = null;  // W3b: a cloud row's default provider follows the keys held
+    renderAll(true);
+    setStatus(st, "ok", t("sp.forgotten"));
+  } catch (e) {
+    setStatus(st, "err", errText(e));
+  }
+});
+
+// W3b: the mode and the table change the draft only; Save sends them (checked server-side)
+document.getElementById("mode-set").addEventListener("change", (ev) => {
+  if (!DRAFT || ev.target.name !== "run-mode") return;
+  DRAFT.mode = ev.target.value;
+  renderRuns();
+  const again = document.querySelector('input[name="run-mode"][value="' + CSS.escape(DRAFT.mode) + '"]');
+  if (again) again.focus();
+});
+document.getElementById("routes-body").addEventListener("change", (ev) => {
+  const el = ev.target;
+  if (!DRAFT) return;
+  let focusId = el.id;
+  if (el.dataset.backend) {
+    DRAFT.rows[el.dataset.backend].backend = el.value;
+  } else if (el.dataset.model) {
+    const name = el.dataset.model;
+    const row = SV.runs.features.find((f) => f.name === name);
+    const backend = shownBackend(row);
+    if (el.value === OTHER) {
+      DRAFT.rows[name].custom = backend;
+      DRAFT.rows[name].models[backend] = "";
+      focusId = "mc-" + name;
+    } else {
+      DRAFT.rows[name].custom = null;
+      DRAFT.rows[name].models[backend] = el.value;
+    }
+  } else return;
+  renderRuns();
+  const again = document.getElementById(focusId);
+  if (again) again.focus();
+});
+document.getElementById("routes-body").addEventListener("input", (ev) => {
+  const el = ev.target;
+  if (!DRAFT || !el.dataset.modelCustom) return;
+  const name = el.dataset.modelCustom;
+  const row = SV.runs.features.find((f) => f.name === name);
+  DRAFT.rows[name].models[shownBackend(row)] = el.value.trim();
+});
+
+// the interface language: the Display control's own preference (one store, scPrefs)
+document.getElementById("sp-ui-lang").addEventListener("change", (ev) => {
+  window.scPrefs.set({ lang: ev.target.value });
+  const again = document.getElementById("sp-ui-lang");
+  if (again) again.focus();
+});
+
+// #2062: a language switch re-renders in place; typed values are kept
+window.scI18n.onChange(() => {
+  if (!SV) return;
+  const cur = { primary: SP.primary.value, secondary: SP.secondary.value, assess_language: SP.assess.value };
+  renderAll(true);
+  fillLanguageSelects(SP.primary, SP.secondary, SP.assess, cur);
+});
+
+mountDisplayControl(document.getElementById("display-host"));
+refresh().then(loadModels);
+</script>
+</body>
+</html>

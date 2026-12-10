@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="ivs.doc_title">Second Chair interviews</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/workspace.css">
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/workspace.js"></script>
+</head>
+<body>
+<!-- W6a (#2371): every interview across jobs (GET /api/interviews), newest first -->
+<div id="topbar" data-topbar="interviews"></div>
+<header class="top">
+  <h1 data-i18n="ivs.h1">Interviews</h1>
+  <div class="toolbar" id="display-host"></div>
+  <p class="disclosure" id="disclosure"></p>
+</header>
+<main class="page">
+  <!-- W6b (#2382): the cockpits THIS home started — Open / Stop (Stop = the child exits) -->
+  <section class="card" aria-labelledby="ck-h">
+    <h2 id="ck-h" tabindex="-1" data-i18n="ck.h">Running cockpits</h2>
+    <p class="lead" data-i18n="ck.lead">Cockpits opened from this workspace. Stop one when the call is over: its process exits and frees the speech model's GPU memory.</p>
+    <div id="cockpits" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
+    <p class="status" id="ck-status" role="status"></p>
+  </section>
+  <section class="card" aria-labelledby="ivs-h">
+    <h2 id="ivs-h" data-i18n="ivs.h1">Interviews</h2>
+    <p class="lead" data-i18n="ivs.lead">Every interview in this workspace, across jobs — newest first.</p>
+    <div id="ivs" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
+    <p class="status" id="ivs-status" role="status"></p>
+  </section>
+  <!-- W6b (#2380): housekeeping — nothing is deleted unless the recruiter clicks and confirms -->
+  <section class="card" aria-labelledby="ab-h">
+    <h2 id="ab-h" tabindex="-1" data-i18n="ab.h">Abandoned interviews</h2>
+    <p class="lead" id="ab-lead"></p>
+    <div id="abandoned" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
+    <p class="status" id="ab-status" role="status"></p>
+  </section>
+</main>
+<script>
+"use strict";
+window.scI18n.apply();
+let DATA = null;
+const COLS = ["col.job", "col.candidate", "col.date", "col.state", "col.reports", "col.actions"];
+
+// Naming rule (tests/test_workspace_pages.py): a value spliced into markup is escapeHtml(…)'d;
+// a helper that returns ready markup is named …Html.
+function reportsHtml(iv) {
+  if (!iv.reports.length) return '<span class="muted">—</span>';
+  return iv.reports.map((r) => '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">' +
+    escapeHtml(r.name) + '</a>').join("<br>");
+}
+function cockpitHtml(iv) {
+  const n = escapeHtml(iv.name);
+  const j = escapeHtml(iv.job);
+  if (iv.cockpit_url) {
+    return '<a class="btn small" href="' + escapeHtml(iv.cockpit_url + "#lang=" + encodeURIComponent(window.scI18n.lang)) +
+      '" target="_blank" rel="noopener">' + escapeHtml(t("iv.cockpit_tab")) + '</a>';
+  }
+  const why = !iv.consent_ok ? t("iv.consent_first") : (iv.served ? t("iv.served_other") : "");
+  return '<button type="button" class="small" data-act="cockpit" data-job="' + j + '" data-iv="' + n + '"' +
+    (why ? ' disabled' : '') + '>' + escapeHtml(t("iv.cockpit_open")) + '</button>' +
+    (why ? '<span class="muted">' + escapeHtml(why) + '</span>' : '');
+}
+function actionsHtml(iv) {
+  return '<span class="row-acts">' + cockpitHtml(iv) +
+    '<a class="btn small" href="' + escapeHtml(iv.job_url) + '" aria-label="' +
+    escapeHtml(t("ivs.open_job_aria", { job: iv.job_title })) + '">' + escapeHtml(t("ivs.open_job")) + '</a>' +
+    '<button type="button" class="small" data-act="rename" data-job="' + escapeHtml(iv.job) + '" data-iv="' + escapeHtml(iv.name) + '"' +
+    (iv.served ? ' disabled' : '') + '>' + escapeHtml(t("iv.rename")) + '</button></span>';
+}
+function rowHtml(iv) {
+  return '<tr data-iv-row="' + escapeHtml(iv.job + "/" + iv.name) + '">' +
+    '<td data-label="' + escapeHtml(t("col.job")) + '"><a href="/job/' + escapeHtml(encodeURIComponent(iv.job)) + '">' + escapeHtml(iv.job_title) + '</a></td>' +
+    '<td data-label="' + escapeHtml(t("col.candidate")) + '">' + escapeHtml(iv.candidate) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.date")) + '">' + escapeHtml(iv.date) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.state")) + '"><span class="chip" data-state="' + escapeHtml(iv.state) + '">' +
+    escapeHtml(ivStateLabel(iv.state)) + '</span>' +
+    (iv.served ? ' <span class="chip info">' + escapeHtml(t("chip.in_a_cockpit")) + '</span>' : '') +
+    (iv.abandoned ? ' <span class="chip warn" data-abandoned>' + escapeHtml(t("ab.chip")) + '</span>' : '') + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.reports")) + '">' + reportsHtml(iv) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.actions")) + '">' + actionsHtml(iv) + '</td></tr>';
+}
+
+// ── W6b (#2382): running cockpits (this home's children) ─────────────────────────────────────
+function sinceText(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso || "");
+  const pad = (v) => String(v).padStart(2, "0");
+  return pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+function cockpitItemHtml(c) {
+  const who = c.candidate || c.name;
+  return '<li class="item" data-cockpit="' + escapeHtml(c.job + "/" + c.name) + '"><div class="top"><h3>' +
+    escapeHtml(c.date) + ' · ' + escapeHtml(who) + '</h3><span class="actions" style="margin:0">' +
+    '<a class="btn small primary" href="' + escapeHtml(c.url + "#lang=" + encodeURIComponent(window.scI18n.lang)) +
+    '" target="_blank" rel="noopener" aria-label="' + escapeHtml(t("ck.open_aria", { candidate: who })) + '">' +
+    escapeHtml(t("ck.open")) + '</a>' +
+    '<button type="button" class="small" data-act="cockpit-stop" data-job="' + escapeHtml(c.job) + '" data-iv="' + escapeHtml(c.name) +
+    '" aria-label="' + escapeHtml(t("ck.stop_aria", { candidate: who })) + '">' + escapeHtml(t("ck.stop")) + '</button></span></div>' +
+    '<p class="meta">' + escapeHtml(c.job_title) + ' · ' + escapeHtml(t("ck.meta", { port: c.port, time: sinceText(c.started_at) })) + '</p></li>';
+}
+function renderCockpits() {
+  const host = document.getElementById("cockpits");
+  const list = DATA.cockpits || [];
+  host.innerHTML = list.length ? '<ul class="plain">' + list.map(cockpitItemHtml).join("") + '</ul>'
+    : '<p class="empty">' + escapeHtml(t("ck.none")) + '</p>';
+  if (window.scTopBar) window.scTopBar.setCockpits(list.length);
+}
+
+// ── W6b (#2380): abandoned interviews — each with Delete… (confirm; the purge, D18) ──────────
+function linesText(iv) {
+  if (iv.transcript_lines == null || iv.transcript_lines === 0) return t("ab.no_transcript");
+  return t("ab.lines", { n: iv.transcript_lines });
+}
+function abandonedItemHtml(iv) {
+  return '<li class="item" data-abandoned-row="' + escapeHtml(iv.job + "/" + iv.name) + '"><div class="top"><h3>' +
+    escapeHtml(iv.date) + ' · ' + escapeHtml(iv.candidate) + '</h3><span class="actions" style="margin:0">' +
+    '<button type="button" class="small danger" data-act="delete" data-job="' + escapeHtml(iv.job) + '" data-iv="' + escapeHtml(iv.name) +
+    '" aria-label="' + escapeHtml(t("ab.delete_aria", { candidate: iv.candidate, date: iv.date })) + '">' +
+    escapeHtml(t("ab.delete")) + '</button></span></div>' +
+    '<p class="meta"><a href="' + escapeHtml(iv.job_url) + '">' + escapeHtml(iv.job_title) + '</a> · ' +
+    escapeHtml(linesText(iv)) + ' · ' + escapeHtml(t("ab.files", { n: iv.files })) + '</p></li>';
+}
+function renderAbandoned() {
+  const rule = DATA.abandoned_rule || { max_lines: 5, after_days: 1 };
+  document.getElementById("ab-lead").textContent =
+    t("ab.lead", { lines: rule.max_lines, n: rule.after_days });
+  const list = DATA.interviews.filter((iv) => iv.abandoned);
+  document.getElementById("abandoned").innerHTML = list.length
+    ? '<ul class="plain">' + list.map(abandonedItemHtml).join("") + '</ul>'
+    : '<p class="empty">' + escapeHtml(t("ab.none")) + '</p>';
+}
+
+function render() {
+  const host = document.getElementById("ivs");
+  document.getElementById("disclosure").textContent = disclosureText(DATA.disclosure);
+  renderCockpits();
+  renderAbandoned();
+  if (!DATA.interviews.length) {
+    host.innerHTML = '<p class="empty">' + escapeHtml(t("ivs.empty")) + ' <a href="/">' + escapeHtml(t("nav.home")) + '</a></p>';
+    return;
+  }
+  host.innerHTML = '<table class="iv"><thead><tr>' +
+    COLS.map((k) => '<th scope="col">' + escapeHtml(t(k)) + '</th>').join("") +
+    '</tr></thead><tbody>' + DATA.interviews.map(rowHtml).join("") + '</tbody></table>';
+}
+
+async function refresh() {
+  try {
+    DATA = await api("GET", "/api/workspace/interviews");
+  } catch (e) {
+    document.getElementById("ivs").innerHTML = '<p class="status err">' + escapeHtml(errText(e)) + '</p>';
+    return;
+  }
+  render();
+}
+
+function ivOf(b) {
+  return DATA.interviews.find((iv) => iv.job === b.dataset.job && iv.name === b.dataset.iv);
+}
+function ivBase(job, name) {
+  return "/api/interviews/" + encodeURIComponent(job) + "/" + encodeURIComponent(name);
+}
+
+document.getElementById("ivs").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-act]");
+  if (!b) return;
+  const iv = ivOf(b);
+  if (!iv) return;
+  const st = document.getElementById("ivs-status");
+  const base = ivBase(iv.job, iv.name);
+  if (b.dataset.act === "rename") {
+    try {
+      const r = await renameInterview(iv.job, iv);
+      if (!r) return;
+      await refresh();
+      setStatus(st, "ok", t("rn.done", { name: r.interview.candidate, folder: r.name }));
+      const again = document.querySelector('[data-iv-row="' + CSS.escape(iv.job + "/" + r.name) + '"] [data-act="rename"]');
+      if (again) again.focus();
+    } catch (e) { setStatus(st, "err", errText(e)); }
+  } else if (b.dataset.act === "cockpit") {
+    const tab = window.open("about:blank", "_blank");
+    setStatus(st, "busy", t("iv.starting"));
+    try {
+      const r = await api("POST", base + "/cockpit");
+      if (tab) { tab.opener = null; tab.location.href = r.url + "#lang=" + encodeURIComponent(window.scI18n.lang); }
+      await refresh();
+      setStatus(st, "ok", t(tab ? "iv.running_tab" : "iv.running_btn", { url: r.url }));
+    } catch (e) {
+      if (tab) tab.close();
+      setStatus(st, "err", errText(e));
+    }
+  }
+});
+
+// Stop = ONE SIGINT to the child (POST …/cockpit/stop): it saves, exits and frees its GPU memory
+document.getElementById("cockpits").addEventListener("click", async (ev) => {
+  const b = ev.target.closest('button[data-act="cockpit-stop"]');
+  if (!b) return;
+  const c = (DATA.cockpits || []).find((x) => x.job === b.dataset.job && x.name === b.dataset.iv);
+  if (!c) return;
+  const st = document.getElementById("ck-status");
+  b.disabled = true;
+  setStatus(st, "busy", t("iv.stopping"));
+  try {
+    await api("POST", ivBase(c.job, c.name) + "/cockpit/stop");
+    await refresh();
+    setStatus(st, "ok", t("ck.stopped", { candidate: c.candidate || c.name }));
+    const next = document.querySelector('#cockpits [data-act="cockpit-stop"]');
+    (next || document.getElementById("ck-h")).focus();
+  } catch (e) {
+    b.disabled = false;
+    setStatus(st, "err", errText(e));
+  }
+});
+
+// Delete… = the existing purge (DELETE /api/interviews/<job>/<name> → store.purge_bundle, D18):
+// only after the dialog names what goes; refused (409) while a cockpit holds .serve.lock
+document.getElementById("abandoned").addEventListener("click", async (ev) => {
+  const b = ev.target.closest('button[data-act="delete"]');
+  if (!b) return;
+  const iv = ivOf(b);
+  if (!iv) return;
+  const st = document.getElementById("ab-status");
+  const ok = await confirmDialog(t("ab.delete_title"),
+    t("ab.delete_body", { candidate: iv.candidate, job: iv.job_title, date: iv.date, n: iv.files }),
+    t("iv.purge_confirm"), iv.job + "/" + iv.name);
+  if (!ok) return;
+  try {
+    const r = await api("DELETE", ivBase(iv.job, iv.name));
+    await refresh();
+    setStatus(st, "ok", t("ab.deleted", { candidate: iv.candidate, date: iv.date, n: r.deleted_files }));
+    const next = document.querySelector('#abandoned [data-act="delete"]');
+    (next || document.getElementById("ab-h")).focus();
+  } catch (e) {
+    setStatus(st, "err", errText(e));
+    await refresh();
+  }
+});
+
+window.scI18n.onChange(() => { if (DATA) render(); });
+mountDisplayControl(document.getElementById("display-host"));
+refresh();
+</script>
+</body>
+</html>

@@ -44,17 +44,26 @@ from .config import (
     STT_SERVE_FIELDS,
     Settings,
     SettingsError,
+    cloud_features,
+    effective_mode,
+    feature_in_use,
     gpu_report,
     load_settings,
+    model_missing_hint,
+    parse_feature_pairs,
+    route_for,
+    routes,
+    settings_for,
 )
 from .intake import IntakeError, check_size, decode_text, extract_text
-from .llm import ChatError
+from .llm import ANALYSIS_REFUSED_FILE, ChatError
 from .models import Languages, Profile
-from .session_lock import SessionLocked
+from .session_lock import SessionLocked, live_owner
 from .store import (
     BadSessionId,
     SessionNotFound,
     bundle_summary,
+    check_session_id,
     list_sessions,
     load_session,
     new_session,
@@ -72,7 +81,39 @@ PRODUCT_NAME = "Second Chair"
 
 
 def _add_settings_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--profile", choices=["local", "api"], default=None)
+    p.add_argument(
+        "--profile",
+        choices=["local", "api"],
+        default=None,
+        help="alias of --mode: api = cloud (needs an API key: OPENAI_API_KEY / ANTHROPIC_API_KEY "
+        "or one remembered on the Settings page)",
+    )
+    p.add_argument(
+        "--mode",
+        choices=["local", "mix", "cloud"],
+        default=None,
+        help="run mode (W3b): local = nothing leaves this machine (default); cloud = every "
+        "feature on the cloud provider; mix = per feature (--feature-backend). Beats "
+        "SECOND_CHAIR_MODE / the Settings page / PROFILE",
+    )
+    p.add_argument(
+        "--feature-backend",
+        dest="feature_backend",
+        action="append",
+        default=None,
+        metavar="FEATURE=local|cloud",
+        help="in mix mode, where one feature runs (prep, analysis, matcher_llm, stt_live, "
+        "stt_posthoc); repeatable; beats SECOND_CHAIR_BACKEND_<FEATURE>",
+    )
+    p.add_argument(
+        "--feature-model",
+        dest="feature_model",
+        action="append",
+        default=None,
+        metavar="FEATURE.local|cloud=MODEL",
+        help="the model a feature uses on that backend (a cloud chat model may be "
+        "anthropic:<m> or openai:<m>); repeatable; beats SECOND_CHAIR_<LOCAL|CLOUD>_MODEL_<FEATURE>",
+    )
     p.add_argument("--stt-model", dest="stt_model", default=None)
     p.add_argument("--stt-device", dest="stt_device", choices=["auto", "cuda", "cpu"], default=None)
     p.add_argument("--sessions-dir", dest="sessions_dir", default=None)
@@ -235,6 +276,26 @@ def build_parser() -> argparse.ArgumentParser:
         "ANALYSE_SECOND_PASS)",
     )
     p.add_argument(
+        "--derive-unsaved",
+        dest="derive_unsaved_spans",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="analyse an asked question that has no saved answer span from a span derived from "
+        "its asked-mark to the line before the next asked-mark, labelled 'derived' in the report "
+        "with lower confidence; saved spans always win (#2066; default off, env "
+        "DERIVE_UNSAVED_SPANS)",
+    )
+    p.add_argument(
+        "--unmarked-span-min-confidence",
+        dest="unmarked_span_min_confidence",
+        default=None,
+        metavar="SCORE|off",
+        help="with --derive-unsaved: a question never marked asked whose matched interviewer "
+        "line scores at least SCORE opens an answer window as if that line had been clicked "
+        "(G45; default 0.85, 'off' restores the W7 rule = only marked questions get a window; "
+        "env UNMARKED_SPAN_MIN_CONFIDENCE)",
+    )
+    p.add_argument(
         "--keep-audio",
         dest="keep_audio",
         action=argparse.BooleanOptionalAction,
@@ -242,6 +303,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="KEEP_AUDIO for this run, same precedence as serve (flag > env KEEP_AUDIO > config "
         "> off; #2068). analyse never copies or deletes --audio (D18): off, it logs that the "
         "recording was left alone",
+    )
+    p.add_argument(
+        "--send-candidate-docs",
+        dest="send_candidate_docs",
+        action="store_true",
+        help="when analysis runs in the cloud: send the CV, cover letter and previous summary to "
+        "the provider for THIS run (SI1); without it the transcript-only analysis runs and the "
+        "report says the documents were not sent. A local analysis always reads them here",
     )
     _add_settings_flags(p)
     _add_workspace_parsers(sub)
@@ -360,8 +429,9 @@ def _add_prep_profile_flag(p: argparse.ArgumentParser) -> None:
         dest="prep_profile",
         choices=["local", "api"],
         default=None,
-        help="the profile interview prep drafts with; beats PREP_PROFILE/config; default: follow "
-        "--profile. api needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment",
+        help="the profile interview prep drafts with (alias: api = the prep row in the cloud, "
+        "mode mix); beats PREP_PROFILE/config; default: follow --profile. api needs an API key "
+        "(OPENAI_API_KEY / ANTHROPIC_API_KEY, or one remembered on the Settings page)",
     )
     p.add_argument(
         "--prep-thinking",
@@ -370,6 +440,23 @@ def _add_prep_profile_flag(p: argparse.ArgumentParser) -> None:
         default=None,
         help="local prep drafts with the model's thinking (default on, env PREP_THINKING); "
         "--no-prep-thinking sends reasoning_effort none (#2047, opt-in). The api profile ignores it",
+    )
+    p.add_argument(
+        "--pl-register",
+        dest="pl_register",
+        choices=["formal", "informal"],
+        default=None,
+        help="how Polish questions address the candidate: formal = Pan/Pani (default), informal "
+        "= ty; both gender-neutral where possible (W4b; beats PREP_PL_REGISTER / Settings page)",
+    )
+    p.add_argument(
+        "--pl-review-thinking",
+        dest="pl_review_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="the local Polish review pass with the model's thinking (default on = follows "
+        "--prep-thinking, env PREP_PL_REVIEW_THINKING); --no-pl-review-thinking sends "
+        "reasoning_effort none to the review call only, the draft keeps its thinking (G32)",
     )
 
 
@@ -408,6 +495,15 @@ def _add_workspace_parsers(sub) -> None:
     q.add_argument("job_slug")
     q.add_argument("--minutes", type=int, default=45, help="interview length (default 45)")
     q.add_argument("--questions", type=int, default=8, help="questions to draft (default 8)")
+    q.add_argument(
+        "--kind-ratio",
+        dest="kind_ratio",
+        default=None,
+        metavar="KIND=PCT,...",
+        help="the question-type mix in percent, a whole-number share for each of "
+        "experience, technical, knowledge, behavioural adding up to 100 (default "
+        "experience=40,technical=25,knowledge=20,behavioural=15; same rule as the web form, D29)",
+    )
     _add_prep_flags(q)
     q = jsub.add_parser("draft", help="the pending generated draft (D29)")
     dsub = q.add_subparsers(dest="draft_cmd", required=True)
@@ -425,6 +521,16 @@ def _add_workspace_parsers(sub) -> None:
     q.add_argument("--candidate", required=True)
     q.add_argument("--cv", default=None, help="candidate CV (PDF, DOCX, MD, TXT)")
     q.add_argument("--date", default=None, help="YYYY-MM-DD (default: today)")
+    _add_settings_flags(q)
+    q = isub.add_parser(
+        "rename",
+        help="rename an interview: the candidate's display name AND its folder (W6a, G39) — the "
+        "web page's Rename, same code; refused while a cockpit serves it or the new folder "
+        "name is taken",
+    )
+    q.add_argument("job_slug")
+    q.add_argument("interview", help="the interview folder name, e.g. 2026-12-03_ann-example")
+    q.add_argument("--candidate", required=True, help="the new candidate name")
     _add_settings_flags(q)
     q = isub.add_parser(
         "tailor", help="draft questions probing this bundle's CV (cv_tailored, D29) — pending"
@@ -468,8 +574,11 @@ def _add_workspace_parsers(sub) -> None:
 # Settings a CLI flag may override (highest precedence, see config.load_settings).
 _CLI_OVERRIDES = (
     "profile",
+    "mode",  # W3b run mode (--feature-backend / --feature-model: settings_from_args)
     "prep_profile",  # D12 amendment 11-26
     "prep_thinking",  # #2047 opt-in
+    "pl_register",  # W4b (#2374)
+    "pl_review_thinking",  # G32 (#2402) opt-in
     "stt_model",
     "stt_device",
     "sessions_dir",
@@ -482,6 +591,8 @@ _CLI_OVERRIDES = (
     "ollama_reset_before_analyse",
     "ollama_reasoning_effort",
     "analyse_second_pass",
+    "derive_unsaved_spans",  # #2066 analyse --derive-unsaved/--no-derive-unsaved
+    "unmarked_span_min_confidence",  # G45 analyse --unmarked-span-min-confidence
     "info_pack_min_confidence",  # D26
     "keep_audio",  # #2053: serve --keep-audio/--no-keep-audio (SI3)
     *STT_SERVE_FIELDS,  # #2048 F5: serve flags for #2063's opt-in STT settings
@@ -491,6 +602,10 @@ _CLI_OVERRIDES = (
 def settings_from_args(args: argparse.Namespace) -> Settings:
     env_file = Path(args.env_file) if args.env_file else DEFAULT_ENV_FILE
     overrides = {k: getattr(args, k, None) for k in _CLI_OVERRIDES}
+    for name, flag in (("feature_backend", "feature-backend"), ("feature_model", "feature-model")):
+        pairs = getattr(args, name, None)
+        if pairs:
+            overrides[name] = parse_feature_pairs(pairs, flag)
     return load_settings(overrides=overrides, env_file=env_file)
 
 
@@ -505,6 +620,9 @@ def cmd_info(args: argparse.Namespace, settings: Settings, out) -> int:
             "chat_provider": settings.chat_provider_name(),
             "data_leaves_machine": settings.data_leaves_machine(),
             "prep_profile": settings.effective_prep_profile().value,  # D12 amendment 11-26
+            "mode": effective_mode(settings),  # W3b
+            "routes": {name: r.as_record() for name, r in routes(settings).items()},
+            "cloud_features": cloud_features(settings),
         },
         "gpu": gpu_report(),
     }
@@ -521,18 +639,26 @@ def cmd_info(args: argparse.Namespace, settings: Settings, out) -> int:
         f"({eff['stt_compute_type']})  chat: {eff['chat_provider']}",
         file=out,
     )
-    prep_api = (
-        f"{settings.prep_api_provider_name()} {settings.prep_api_model()}"
-        if settings.effective_prep_profile() is Profile.API
-        else f"ollama {settings.ollama_model}"
-    )
-    print(f"interview prep: {eff['prep_profile']} ({prep_api})", file=out)
-    if eff["data_leaves_machine"]:
-        print(
-            "!! api profile: transcript and candidate documents WILL be sent to the provider "
-            "(SI1 disclosure)",
-            file=out,
+    prep = route_for(settings, "prep")
+    print(f"interview prep: {eff['prep_profile']} ({prep.provider} {prep.model})", file=out)
+    print(f"mode: {eff['mode']}", file=out)
+    for name, r in routes(settings).items():
+        unused = (
+            "" if feature_in_use(settings, name) else "  (not used: MATCHER_ROUTE is lexical/off)"
         )
+        print(f"  {name}: {r.backend} — {r.provider} {r.model}{unused}", file=out)
+    local_chat = {
+        r.model
+        for name, r in routes(settings).items()
+        if r.kind == "chat" and r.backend == "local" and feature_in_use(settings, name)
+    }
+    have = installed_models(settings) if local_chat else None  # G15: one bounded /api/tags
+    for model in sorted(local_chat):  # silent when Ollama did not answer
+        if have is not None and _tagged(model) not in have:
+            print(f"!! {model_missing_hint(model)}", file=out)
+    line = si1_disclosure_line(settings)
+    if line:
+        print(line, file=out)
     gpu = payload["gpu"]
     assert isinstance(gpu, dict)
     if gpu.get("cuda_devices", 0) > 0:
@@ -600,13 +726,13 @@ def cmd_analyse(args: argparse.Namespace, settings: Settings, out) -> int:
             f"({len(lines)} lines)",
             file=out,
         )
-        _write_report(session, lines, settings, folder, out)
+        _write_report(session, lines, settings, folder, out, send_docs=args.send_candidate_docs)
         return 0
-    if settings.data_leaves_machine():
+    stt = route_for(settings, "stt_posthoc")
+    if stt.backend == "cloud":
         print(
-            "!! api profile: audio segments, the transcript and candidate documents WILL be "
-            f"sent to {settings.stt_provider_name()} / {settings.chat_provider_name()} "
-            "(SI1 disclosure — recorded in the report)",
+            f"!! stt_posthoc runs in the cloud: the recording's audio segments WILL be sent to "
+            f"{stt.provider} ({stt.model}) (SI1 disclosure — recorded in the report)",
             file=out,
         )
     print(f"transcribing {args.audio} with {settings.stt_provider_name()} ...", file=out)
@@ -631,18 +757,25 @@ def cmd_analyse(args: argparse.Namespace, settings: Settings, out) -> int:
     else:
         print(f"no question proposals raised (route={settings.matcher_route})", file=out)
 
-    _write_report(session, result.lines, settings, folder, out)
+    _write_report(
+        session,
+        result.lines,
+        settings,
+        folder,
+        out,
+        send_docs=args.send_candidate_docs,
+        stt_feature="stt_posthoc",
+    )
     return 0
 
 
 def si1_disclosure_line(settings: Settings) -> str:
-    """The api-profile SI1 line ``serve`` prints (the cockpit sends the transcript and candidate
-    documents to the runtime provider). Interview prep never prints it: a prep-only run sends no
-    transcript, so it prints exactly what THAT run sends instead (``prep_run_line``, #2048)."""
-    return (
-        "!! api profile: the transcript and candidate documents WILL be sent to "
-        f"{settings.chat_provider_name()} (SI1 disclosure — shown in the cockpit)"
-    )
+    """The SI1 line ``serve`` prints when any feature runs in the cloud: it names EXACTLY those
+    features and where each goes (W3b, ``ui_i18n.si1_route_lines``); "" when all is local.
+    Interview prep prints what each run sends instead (``prep_run_line``, #2048)."""
+    from .ui_i18n import si1_route_lines  # noqa: PLC0415
+
+    return si1_route_lines(settings)["en"]
 
 
 def _bind_note(settings: Settings) -> str:
@@ -657,14 +790,31 @@ def cmd_serve(args: argparse.Namespace, settings: Settings, out) -> int:
     No bundle → the workspace home (D28/D29 UI, ``workspace_app``): home + prep editor over
     ``--workspace``; "Open cockpit" there spawns ``serve <interview-dir>`` children."""
     if args.session_dir is None:
+        from . import procs  # noqa: PLC0415
+        from .session_lock import pid_alive  # noqa: PLC0415
         from .workspace_app import serve_workspace  # noqa: PLC0415
 
+        # G43 (D28, one home per root): a hand-started home on a root whose run file names a LIVE
+        # home (its pid runs and its URL answers as this root's home) is refused with one line;
+        # a stale file still starts. The probes are looked up per call (tests inject them).
+        decision = procs.decide_home(
+            settings.workspace_dir,
+            alive=pid_alive,
+            answers=lambda url, root, pid: procs.home_answers(url, root, pid),
+        )
+        if decision.action == "reuse":
+            print(
+                f"error: a Second Chair home for {settings.workspace_dir} is already running at "
+                f"{decision.url} — open that, or stop it first (one home per workspace, D28)",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"workspace home for {settings.workspace_dir} on http://{settings.host}:{settings.port}"
             f" ({_bind_note(settings)}) — Ctrl-C once stops it and every cockpit opened from it",
             file=out,
         )
-        if settings.data_leaves_machine():
+        if si1_disclosure_line(settings):
             print(si1_disclosure_line(settings), file=out)
         if settings.keep_audio:
             print(
@@ -688,8 +838,16 @@ def cmd_serve(args: argparse.Namespace, settings: Settings, out) -> int:
         f"({_bind_note(settings)}) — consent {consent}",
         file=out,
     )
-    if settings.data_leaves_machine():
+    if si1_disclosure_line(settings):
         print(si1_disclosure_line(settings), file=out)
+    stt_live = route_for(settings, "stt_live")
+    if stt_live.backend == "cloud":
+        print(
+            f"!! live transcription runs in the cloud: the call audio leaves this machine for "
+            f"{stt_live.provider} ({stt_live.model}) while capture runs (SI1; the cockpit shows a "
+            "banner)",
+            file=out,
+        )
     if replay_events:
         print(f"replay demo ready: {len(replay_events)} events from {replay_path}", file=out)
     if settings.keep_audio:
@@ -702,39 +860,239 @@ def cmd_serve(args: argparse.Namespace, settings: Settings, out) -> int:
     return 0
 
 
-def _write_report(session, lines, settings: Settings, folder: Path, out) -> dict[str, Path]:
+def installed_models(settings: Settings, timeout: float = 1.5) -> set[str] | None:
+    """G15: the models the local Ollama has (``/api/tags`` names, tagged), or None when it did not
+    answer. One bounded GET; loads no model; never raises."""
+    from .llm import _ollama_json  # noqa: PLC0415 — the one Ollama JSON helper
+
+    root = settings.ollama_base_url.rstrip("/").removesuffix("/v1")
+    try:
+        tags = _ollama_json(f"{root}/api/tags", timeout=timeout)
+    except (OSError, ValueError):
+        return None
+    names: set[str] = set()
+    for m in tags.get("models") or []:
+        if isinstance(m, dict):
+            names |= {_tagged(str(m[k])) for k in ("name", "model") if m.get(k)}
+    return names
+
+
+def _tagged(model: str) -> str:
+    return model if ":" in model else f"{model}:latest"
+
+
+def analyser_model_hint(settings: Settings) -> str:
+    """G15: "" when ``OLLAMA_MODEL`` is installed (or Ollama did not answer — nothing to say
+    then); else one line on how to build / pull it (``config.model_missing_hint``)."""
+    have = installed_models(settings)
+    if have is None or _tagged(settings.ollama_model) in have:
+        return ""
+    return model_missing_hint(settings.ollama_model)
+
+
+def _nvidia_smi(query: str) -> str | None:
+    """``nvidia-smi <query> --format=csv,noheader,nounits`` stdout (None = no NVIDIA tool / no
+    answer). Bounded (10 s); never raises."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        done = subprocess.run(
+            ["nvidia-smi", query, "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def gpu_free_mib() -> int | None:
+    """#2370: free memory of the first GPU in MiB from ``nvidia-smi`` (None = unknown)."""
+    text = _nvidia_smi("--query-gpu=memory.free")
+    first = (text or "").strip().splitlines()[:1]
+    return int(first[0].strip()) if first and first[0].strip().isdigit() else None
+
+
+def _gpu_mib_by_pid() -> dict[int, int] | None:
+    """GPU memory per PID from ``nvidia-smi`` (None = no NVIDIA tool / no answer). Bounded."""
+    text = _nvidia_smi("--query-compute-apps=pid,used_memory")
+    if text is None:
+        return None
+    out: dict[int, int] = {}
+    for row in text.splitlines():
+        parts = [p.strip() for p in row.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = out.get(int(parts[0]), 0) + int(parts[1])
+    return out
+
+
+def gpu_holding_cockpits(
+    settings: Settings, folder: Path, gpu: dict[int, int] | None | bool = True
+) -> list[dict]:
+    """#2381 (field test F0/F9): cockpits (``serve`` holding a live ``.serve.lock``) that hold
+    GPU memory — each keeps its Whisper model resident, and two of them (2 × 2.25 GB) left the 16k
+    analyser no room on the 12-01 call. Scans the analysed folder, every workspace interview and
+    every ``sessions/`` bundle. ``gpu`` = PID → MiB (``True`` = ask ``nvidia-smi``; None = unknown:
+    every live cockpit is listed, with ``gpu_mib`` None)."""
+    usage = _gpu_mib_by_pid() if gpu is True else gpu
+    dirs = {Path(folder)}
+    jobs = Path(settings.workspace_dir) / "jobs"
+    if jobs.is_dir():
+        dirs.update(p for p in jobs.glob(f"*/{ws.INTERVIEWS_DIR}/*") if p.is_dir())
+    if Path(settings.sessions_dir).is_dir():
+        dirs.update(p for p in Path(settings.sessions_dir).iterdir() if p.is_dir())
+    holders: list[dict] = []
+    for d in sorted(dirs):
+        owner = live_owner(d)
+        if owner is None:
+            continue
+        pid = int(owner.get("pid") or 0)
+        mib = None if usage is None else usage.get(pid, 0)
+        if mib == 0:
+            continue  # a cockpit whose Whisper never loaded holds no GPU memory
+        holders.append({"pid": pid, "folder": str(d), "gpu_mib": mib})
+    return holders
+
+
+def gpu_holder_warning(holder: dict) -> str:
+    held = (
+        f"holds {holder['gpu_mib']} MiB of GPU memory"
+        if holder["gpu_mib"] is not None
+        else "is running (GPU use unknown — nvidia-smi did not answer)"
+    )
+    return (
+        f"!! warning: a cockpit (serve PID {holder['pid']}, {holder['folder']}) {held} — its "
+        "Whisper model stays resident, so the analyser may not fit next to it. Stop that cockpit "
+        "first (Stop in the workspace, or Ctrl-C once in its terminal)."
+    )
+
+
+def analysis_docs_line(settings: Settings, send_docs: bool) -> tuple[bool, str]:
+    """``(candidate_docs, line)`` for one analysis run (W3b, SI1): on a LOCAL analysis route the
+    candidate documents are read on this machine; on a CLOUD route they go only with the per-run
+    tick (``--send-candidate-docs``) — without it the transcript-only analysis runs. ``line`` is
+    "" when nothing leaves the machine."""
+    r = route_for(settings, "analysis")
+    if r.backend == "local":
+        return True, ""
+    if send_docs:
+        return True, (
+            f"!! analysis runs in the cloud: the transcript and the candidate documents (CV, "
+            f"cover letter, previous summary) WILL be sent to {r.provider} ({r.model}) for this "
+            "run (SI1 disclosure — recorded in the report)"
+        )
+    return False, (
+        f"!! analysis runs in the cloud: the transcript WILL be sent to {r.provider} "
+        f"({r.model}); the candidate documents stay on this machine (pass "
+        "--send-candidate-docs to send them for this run; SI1 disclosure — recorded in the report)"
+    )
+
+
+def _write_report(
+    session,
+    lines,
+    settings: Settings,
+    folder: Path,
+    out,
+    *,
+    send_docs: bool = False,
+    stt_feature: str = "stt_live",
+) -> dict[str, Path]:
     """Analyse the transcript (D17) and render the report to md + HTML in the SESSION folder.
 
     Kept separate so ``purge`` reaches the files (they live under ``folder``, D18) and so the
-    disclosure is written by the profile that actually ran (``local`` → Ollama, ``api`` → the
-    keyed provider). Report rendering is pure; the file I/O lives here (the CLI), not in report.py.
+    disclosure is written by the routes that actually ran (W3b: the ``analysis`` and
+    ``matcher_llm`` rows, and ``stt_feature`` — the cockpit's live STT, or ``stt_posthoc`` for a
+    recording). Report rendering is pure; the file I/O lives here (the CLI), not in report.py.
     """
     from .analysis import analyse  # noqa: PLC0415
-    from .llm import build_chat_provider  # noqa: PLC0415
+    from .llm import PromptTooLong, analysis_context_window, build_feature_chat  # noqa: PLC0415
     from .report import build_report, output_paths, render_html, render_markdown  # noqa: PLC0415
 
+    a_route = route_for(settings, "analysis")
+    local = a_route.backend == "local"
+    candidate_docs, docs_line = analysis_docs_line(settings, send_docs)
+    if docs_line:
+        print(docs_line, file=out)
     print(
-        f"analysing {len(lines)} transcript line(s) with {settings.chat_provider_name()} ...",
+        f"analysing {len(lines)} transcript line(s) with {a_route.provider} ({a_route.model}) ...",
         file=out,
     )
-    if settings.profile is Profile.LOCAL and settings.ollama_reasoning_effort:
+    if local and settings.ollama_reasoning_effort:
         print(f"reasoning_effort={settings.ollama_reasoning_effort} (opt-in, #2012)", file=out)
     if settings.analyse_second_pass:
         print("second_pass=on (opt-in, #999)", file=out)
-    chat = build_chat_provider(settings)
+    if settings.derive_unsaved_spans:
+        print(
+            "derive_unsaved=on (opt-in, #2066): asked questions without a saved answer are read "
+            "from a span derived from the asked-mark, labelled 'derived' in the report",
+            file=out,
+        )
+        if settings.unmarked_span_min_confidence is not None:
+            print(
+                "unmarked_span_min_confidence="
+                f"{settings.unmarked_span_min_confidence} (G45, default 0.85; off = the W7 rule): "
+                "a never-marked question with a matched line at or above it is derived too",
+                file=out,
+            )
+    chat = build_feature_chat(settings, "analysis")
+    # W3b: the llm/hybrid answer matcher asks for its own row (lexical needs no model)
+    matcher_chat = (
+        build_feature_chat(settings, "matcher_llm")
+        if feature_in_use(settings, "matcher_llm")
+        else None
+    )
+    window = 0
+    if local:
+        a_settings = settings_for(settings, "analysis")
+        # #2381: the window the prompts must fit = what the model really loads (baked num_ctx caps
+        # OLLAMA_CONTEXT_TOKENS); the post-call truncation signal compares against the same number.
+        window, source = analysis_context_window(a_settings)
+        if hasattr(chat, "context_window"):
+            chat.context_window = window
+        shown = window or "unchecked"
+        print(f"analyser {a_route.model}: {shown} tokens ({source})", file=out)
+        hint = analyser_model_hint(a_settings)  # G15: say how to build it before the call fails
+        if hint:
+            print(f"!! {hint}", file=out)
+        for holder in gpu_holding_cockpits(settings, folder):
+            print(gpu_holder_warning(holder), file=out)
     # #2006: temp-0 output depends on Ollama's prompt-cache state, so start every run cold.
     reset = getattr(chat, "reset_prompt_cache", None)
-    if settings.profile is Profile.LOCAL and settings.ollama_reset_before_analyse and reset:
+    if local and settings.ollama_reset_before_analyse and reset:
         reset()
-    analysis = analyse(
-        session,
-        lines,
-        chat,
-        matcher_route=settings.matcher_route,
-        min_confidence=settings.matcher_min_confidence,
-        second_pass=settings.analyse_second_pass,
+    refused_path = folder / ANALYSIS_REFUSED_FILE
+    try:
+        analysis = analyse(
+            session,
+            lines,
+            chat,
+            matcher_route=settings.matcher_route,
+            min_confidence=settings.matcher_min_confidence,
+            second_pass=settings.analyse_second_pass,
+            derive_unsaved=settings.derive_unsaved_spans,
+            derived_confidence_factor=settings.derived_confidence_factor,
+            context_window=window,
+            model_name=getattr(chat, "model_name", ""),
+            matcher_chat=matcher_chat,
+            candidate_docs=candidate_docs,
+            anchor_lookback_s=settings.answer_anchor_lookback_seconds,  # #2378, as the server
+            unmarked_min_confidence=settings.unmarked_span_min_confidence,  # G45, 0.85
+        )
+    except PromptTooLong as e:
+        # #2381: the workspace UI shows this on the interview row (ids/sizes only, no content);
+        # inside the bundle, so purge removes it (D18). Then main() prints it and exits 1.
+        record = {**e.as_record(), "at": datetime.now().isoformat(timespec="seconds")}
+        folder.mkdir(parents=True, exist_ok=True)
+        _write_atomic(refused_path, json.dumps(record, indent=1))
+        raise
+    if refused_path.is_file():
+        refused_path.unlink()  # an earlier refusal no longer describes this interview
+    report = build_report(
+        session, analysis, settings, stt_feature=stt_feature, candidate_docs_sent=candidate_docs
     )
-    report = build_report(session, analysis, settings)
     paths = output_paths(folder, datetime.now())
     folder.mkdir(parents=True, exist_ok=True)
     _write_atomic(paths["md"], render_markdown(report))
@@ -743,10 +1101,11 @@ def _write_report(session, lines, settings: Settings, folder: Path, out) -> dict
         logger.info("report written: %s", paths[kind])
         print(f"report → {paths[kind]}", file=out)
     n_contra = len(analysis.contradictions())
+    d = report.disclosure
     print(
         f"analysis: {len(analysis.analyses)} question finding(s), {n_contra} grounded "
-        f"contradiction(s); profile={settings.profile.value}, "
-        f"data left machine={'yes' if settings.data_leaves_machine() else 'no'} (D18)",
+        f"contradiction(s); profile={d.profile.value}, mode={effective_mode(settings)}, "
+        f"data left machine={'yes' if d.data_left_machine else 'no'} (D18)",
         file=out,
     )
     for r in analysis.rejected_contradictions:  # #1994: dropped as non-conflicts — say so
@@ -795,6 +1154,30 @@ def _read_paste_file(path: Path) -> str:
         raise IntakeError(f"{path}: no such file")
     check_size(path.stat().st_size, path.name)
     return decode_text(path.read_bytes())
+
+
+def _parse_kind_ratio(spec: str | None) -> dict[str, int] | None:
+    """G28: ``experience=40,technical=25,knowledge=20,behavioural=15`` → the checked mix, by the
+    web form's own rule (``prep.kind_ratio_errors``); None when the flag is absent (the default
+    mix). A malformed or invalid value raises ``WorkspaceError`` — an ``error:`` line, exit 1."""
+    from . import prep  # noqa: PLC0415
+
+    if spec is None:
+        return None
+    raw: dict[str, object] = {}
+    for part in spec.split(","):
+        key, sep, value = part.partition("=")
+        key, value = key.strip().lower(), value.strip()
+        if not sep or not key or not value.lstrip("-").isdigit() or key in raw:
+            raise ws.WorkspaceError(
+                f"--kind-ratio {spec!r}: use KIND=PERCENT pairs, each type once, e.g. "
+                "experience=40,technical=25,knowledge=20,behavioural=15"
+            )
+        raw[key] = int(value)
+    errors = prep.kind_ratio_errors(raw)
+    if errors:
+        raise ws.WorkspaceError(f"--kind-ratio {spec!r}: {errors[0]}")
+    return prep.kind_ratio(raw)
 
 
 def _parse_languages(spec: str | None, assess: str | None) -> Languages | None:
@@ -861,6 +1244,34 @@ def _prep_chat(settings: Settings, out, *, cv: bool = False, send_docs: bool = F
     return chat, api_run and not use_api
 
 
+def _pl_reviewer(
+    settings: Settings, out, languages: list[str], *, cv: bool = False, send_docs: bool = False
+):
+    """W4b (#2374): the ``pl_wording`` row's chat for the PL review pass, or None (off, or no
+    Polish). CV questions are candidate data (D28): a cloud row gets them only with
+    ``--send-candidate-docs`` (D12/SI1), else they are reviewed on this machine. Says where."""
+    if not settings.pl_review or "pl" not in languages:
+        return None
+    from .config import route_for  # noqa: PLC0415
+    from .llm import OllamaProvider, build_feature_chat  # noqa: PLC0415
+
+    route = route_for(settings, "pl_wording")
+    backend = "local" if (cv and route.backend == "cloud" and not send_docs) else route.backend
+    route = route_for(settings, "pl_wording", backend)
+    if backend == "cloud":
+        what = "the drafted CV questions" if cv else "the drafted questions"
+        print(
+            f"!! Polish review: {what} WILL be sent to {route.provider} ({route.model}) (SI1)",
+            file=out,
+        )
+    else:
+        print(f"Polish review on this machine ({route.model})", file=out)
+    chat = build_feature_chat(settings, "pl_wording", backend)
+    if not settings.prep_thinking and isinstance(chat, OllamaProvider):
+        return chat.without_thinking()
+    return chat
+
+
 def _print_stats(stats, out) -> None:
     print(
         f"  model {stats.model or '?'}: {stats.calls} call(s), {stats.wall_seconds:.1f}s, "
@@ -918,10 +1329,19 @@ def cmd_job(args: argparse.Namespace, settings: Settings, out) -> int:
                 file=out,
             )
             return 0
+        ratio = _parse_kind_ratio(args.kind_ratio)  # G28: refused before any model call
         chat, _ = _prep_chat(settings, out)
+        langs = prep.session_languages(ws.load_job(job_dir).languages)
+        reviewer = _pl_reviewer(settings, out, langs)  # W4b
         print(f"drafting interview prep for {job_dir.name} with {chat.name} ...", file=out)
         draft = prep.draft_job_prep(
-            job_dir, chat, target_minutes=args.minutes, n_questions=args.questions
+            job_dir,
+            chat,
+            target_minutes=args.minutes,
+            n_questions=args.questions,
+            ratio=ratio,
+            register=settings.pl_register,
+            reviewer=reviewer,
         )
         _print_draft(draft, out)
         if draft.ungrounded:
@@ -965,9 +1385,15 @@ def cmd_interview(args: argparse.Namespace, settings: Settings, out) -> int:
             )
             return 0
         chat, forced_local = _prep_chat(settings, out, cv=True, send_docs=args.send_candidate_docs)
+        langs = prep.session_languages(load_session(folder).languages)
+        reviewer = _pl_reviewer(  # W4b: CV questions are candidate data (the tick rule)
+            settings, out, langs, cv=True, send_docs=args.send_candidate_docs
+        )
         print(f"drafting CV-tailored questions for {folder.name} with {chat.name} ...", file=out)
         try:
-            questions = prep.draft_cv_questions(folder, chat, n=args.n)
+            questions = prep.draft_cv_questions(
+                folder, chat, n=args.n, register=settings.pl_register, reviewer=reviewer
+            )
         except ChatError as e:
             if not forced_local:
                 raise
@@ -986,6 +1412,20 @@ def cmd_interview(args: argparse.Namespace, settings: Settings, out) -> int:
         print(
             f"PENDING draft → {folder / prep.CV_DRAFT_FILE} (accept with `{PROG} interview "
             f"accept-tailored {folder}`)",
+            file=out,
+        )
+        return 0
+    if args.interview_cmd == "rename":
+        job_dir = ws.job_path(settings.workspace_dir, args.job_slug)
+        check_session_id(args.interview)  # a bare folder name: never a path out of interviews/
+        folder = job_dir / ws.INTERVIEWS_DIR / args.interview
+        # the route's own function: .serve.lock refusal, taken-name refusal, one atomic rename.
+        # (The web route's "a model task is running here" check needs the server's task board;
+        # a second process cannot see it, so the CLI relies on .serve.lock only.)
+        new = ws.rename_interview(folder, args.candidate)
+        print(
+            f"renamed interview {args.interview} → {new.name} ({new}); the consent record keeps "
+            "the old spelling (D18)",
             file=out,
         )
         return 0

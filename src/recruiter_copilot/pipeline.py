@@ -27,7 +27,7 @@ from .stt import (
     DecodedSegment,
     LanguagePolicy,
     SttProvider,
-    build_stt_provider,
+    build_feature_stt,
     transcribe_segments,
     write_transcript,
 )
@@ -52,6 +52,7 @@ class PipelineStats:
     code_switch_segments: int = 0
     decode_passes: int = 0
     stt_provider: str = ""
+    silence_dropped: int = 0  # #2379: candidate silence-phrase pieces kept out of the lines
 
     @property
     def realtime_factor(self) -> float:
@@ -89,7 +90,7 @@ def transcribe_recording(
     segments = segment_source(source, settings)
     logger.info("segmented into %d speech segments", len(segments))
 
-    provider = provider or build_stt_provider(settings, session=session)
+    provider = provider or build_feature_stt(settings, "stt_posthoc", session=session)
     policy = LanguagePolicy.from_languages(session.languages)
     lines, decoded = transcribe_segments(segments, provider, policy, on_line=on_line)
 
@@ -102,6 +103,7 @@ def transcribe_recording(
         code_switch_segments=sum(1 for d in decoded if d.code_switch),
         decode_passes=sum(d.decode_passes for d in decoded),
         stt_provider=getattr(provider, "name", "unknown"),
+        silence_dropped=sum(len(d.dropped) for d in decoded),
     )
     for line in lines:
         stats.languages[line.lang or "?"] = stats.languages.get(line.lang or "?", 0) + 1
@@ -137,10 +139,28 @@ def resample(source: AudioSource, target_rate: int) -> AudioSource:
     )
 
 
+def dropped_records(decoded: list[DecodedSegment]) -> list[dict]:
+    """#2379: the raw record of every candidate silence-phrase piece kept out of the lines."""
+    rows = []
+    for d in decoded:
+        for piece in d.dropped:
+            rows.append({"speaker": Speaker.CANDIDATE.value, **piece.as_record()})
+    return rows
+
+
 def save_transcript(
-    folder: Path, lines: list[TranscriptLine], stats: PipelineStats, proposals: list[Proposal]
+    folder: Path,
+    lines: list[TranscriptLine],
+    stats: PipelineStats,
+    proposals: list[Proposal],
+    dropped: list[dict] | None = None,
 ) -> dict[str, Path]:
-    """Write the machine-readable and human-readable transcripts into the session folder."""
+    """Write the machine-readable and human-readable transcripts into the session folder.
+
+    ``dropped`` (#2379) is written as ``dropped_silence`` — what STT produced and the transcript
+    does not show. ``None`` carries the existing file's record forward, so a later live re-persist
+    never erases it; the record sits in ``transcript.json``, so ``purge`` removes it (D18).
+    """
     folder.mkdir(parents=True, exist_ok=True)
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -148,6 +168,10 @@ def save_transcript(
         "lines": [to_dict(line) for line in lines],
         "proposals": [p.as_dict() for p in proposals],
     }
+    if dropped is None:
+        dropped = (load_transcript_payload(folder) or {}).get("dropped_silence") or []
+    if dropped:
+        payload["dropped_silence"] = dropped
     json_path = folder / TRANSCRIPT_JSON
     tmp = json_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -215,7 +239,7 @@ def run_posthoc(
         len(proposals),
         settings.matcher_route,
     )
-    save_transcript(folder, lines, stats, proposals)
+    save_transcript(folder, lines, stats, proposals, dropped=dropped_records(decoded))
     if not settings.keep_audio:
         logger.info(
             "KEEP_AUDIO=0: the recording at %s is the interviewer's own file and is left alone; "

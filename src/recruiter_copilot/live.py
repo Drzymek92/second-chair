@@ -494,6 +494,9 @@ class LiveCapture:
         self.started_at: float | None = None
         self.lines = 0
         self.decode_errors = 0
+        # #2379: raw record of candidate silence-phrase pieces kept out of the live lines
+        # (call-clock times; also one INFO log record each, from ``stt.transcribe_segments``)
+        self.dropped: list[dict[str, Any]] = []
         self._decoding = False  # #2027: a segment is taken off the queue and not yet task_done
         self._inflight: set[threading.Thread] = set()  # #2028: STT calls (load/decode) running
         # #994: audio a role contributed BEFORE its stream was replaced by a later capture, so the
@@ -702,7 +705,7 @@ class LiveCapture:
             segment = await self.queue.get()
             self._decoding = True
             try:
-                lines, _decoded = await run_in_daemon_thread(
+                lines, decoded = await run_in_daemon_thread(
                     transcribe_segments,
                     [segment],
                     provider,
@@ -710,6 +713,13 @@ class LiveCapture:
                     inflight=self._inflight,
                     name="live-stt-decode",
                 )
+                for d in decoded:
+                    # G13: same row shape as the post-hoc ``pipeline.dropped_records`` (only the
+                    # candidate channel is ever gated, #2379)
+                    self.dropped.extend(
+                        {"speaker": Speaker.CANDIDATE.value, **p.as_record()}
+                        for p in getattr(d, "dropped", ())
+                    )
                 for line in lines:
                     self.lines += 1
                     await self.on_line(line)
@@ -726,6 +736,7 @@ class LiveCapture:
         provider = getattr(self.provider, "name", None) if self.provider is not None else None
         view = live_view(self.streams, self.queue.qsize(), self.lines, provider)
         view["decode_errors"] = self.decode_errors
+        view["silence_dropped"] = len(self.dropped)  # #2379: a count only, never the text
         view["clock_base"] = self.clock_base
         view["keep_audio"] = self.keep_audio  # #2053: the cockpit says so while it is on (SI1/SI3)
         # #2068: roles whose audio is no longer kept, and why (the cockpit line changes)

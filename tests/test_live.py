@@ -271,6 +271,43 @@ def test_concurrent_ensure_provider_loads_the_model_once(settings, demo_session)
     assert isinstance(first, StubStt) and first is second is live.provider
 
 
+def test_live_decode_loop_keeps_a_dropped_silence_phrase_out_of_the_lines(settings, demo_session):
+    """#2379: a candidate silence hallucination never reaches ``on_line``; the capture keeps the
+    raw record (call-clock times) and the snapshot shows a count only."""
+    import asyncio
+
+    from recruiter_copilot.audio import Segment
+    from recruiter_copilot.live import LiveCapture
+    from recruiter_copilot.stt import DecodedPiece
+
+    class SilentHallucination:
+        name = "stub"
+
+        def decode(self, audio, policy) -> DecodedSegment:  # noqa: ARG002
+            piece = DecodedPiece(0.0, 1.0, "Dzięki za oglądanie!", "pl", rms=0.0)
+            return DecodedSegment(piece.text, "pl", 1.0, 0.0, 1.0, pieces=(piece,))
+
+    got: list[TranscriptLine] = []
+
+    async def on_line(line: TranscriptLine) -> None:
+        got.append(line)
+
+    live = LiveCapture(settings, demo_session, SilentHallucination, on_line=on_line)
+    pcm = np.zeros(16000, dtype=np.int16).tobytes()
+
+    async def main() -> None:
+        live._ensure_worker()
+        await live.queue.put(Segment(0, 42.0, 43.0, pcm, 1.0, Speaker.CANDIDATE))
+        await asyncio.wait_for(live.queue.join(), timeout=5)
+        live.worker.cancel()
+
+    asyncio.run(main())
+    assert got == [] and live.lines == 0
+    assert [(d["t_start"], d["text"]) for d in live.dropped] == [(42.0, "Dzięki za oglądanie!")]
+    assert live.dropped[0]["speaker"] == "candidate"  # G13: the post-hoc row shape
+    assert live.view()["silence_dropped"] == 1
+
+
 def test_failed_provider_load_reaches_every_waiter_and_is_not_cached(settings, demo_session):
     """#2032: a failed load is surfaced to ALL concurrent waiters; the next call loads again."""
     import asyncio
@@ -789,6 +826,58 @@ def test_re_persisting_the_same_capture_is_idempotent(tmp_path: Path, settings):
     assert stats["lines"] == 2
     assert stats["segments"] == 2  # not doubled
     assert stats["audio_seconds"] == 8.0  # base frozen → not doubled
+
+
+def _dropped_row(t: float, text: str = "Napisy stworzone przez społeczność Amara.org") -> dict:
+    return {
+        "speaker": "candidate",
+        "t_start": t,
+        "t_end": t + 2.0,
+        "text": text,
+        "lang": "pl",
+        "no_speech_prob": 0.0,
+        "rms": 0.002,
+        "speech_fraction": None,
+    }
+
+
+def test_live_dropped_silence_reaches_transcript_json_idempotently(tmp_path: Path, settings):
+    """G13: ``LiveCapture.dropped`` lands in ``dropped_silence`` on the stop + shutdown writes,
+    deduped like the lines (#994), and a later capture's rows join the earlier ones."""
+    from recruiter_copilot.pipeline import load_transcript_payload
+
+    folder = _copy_demo(tmp_path)
+    line = TranscriptLine(0.0, 4.0, "alpha", Speaker.INTERVIEWER, "pl")
+    a = _fresh_capture(folder, settings, [line], audio_seconds=4.0, segments=1)
+    a.live.dropped.extend([_dropped_row(10.0), _dropped_row(5.0)])
+    a.persist_transcript()  # Stop (schedule_finish → finish_live)
+    a.persist_transcript()  # lifespan shutdown — the same capture again
+    rows = load_transcript_payload(folder)["dropped_silence"]
+    assert [r["t_start"] for r in rows] == [5.0, 10.0]  # once each, time-ordered
+    assert all(r["speaker"] == "candidate" for r in rows)
+
+    # a second process: one new row + one identical to the file's (dedups away)
+    b = _fresh_capture(
+        folder, settings, [TranscriptLine(20.0, 22.0, "beta", Speaker.INTERVIEWER, "pl")]
+    )
+    b.live.dropped.extend([_dropped_row(5.0), _dropped_row(30.0, "Thanks for watching!")])
+    b.persist_transcript()
+    rows = load_transcript_payload(folder)["dropped_silence"]
+    assert [r["t_start"] for r in rows] == [5.0, 10.0, 30.0]
+
+
+def test_server_shutdown_persists_live_dropped_silence(tmp_path: Path, settings):
+    """G13, shutdown path: an unstopped call's dropped rows are written by the lifespan persist."""
+    from recruiter_copilot.pipeline import load_transcript_payload
+
+    app, folder = _bound_app(tmp_path, settings)
+    cockpit = app.state.cockpit
+    cockpit.transcript.append(TranscriptLine(0.0, 2.0, "still talking", Speaker.INTERVIEWER, "pl"))
+    cockpit.live.lines = 1
+    cockpit.live.dropped.append(_dropped_row(3.0))
+    with TestClient(app):
+        pass  # lifespan shutdown
+    assert load_transcript_payload(folder)["dropped_silence"] == [_dropped_row(3.0)]
 
 
 def test_replay_only_serve_does_not_clobber_a_prior_capture(tmp_path: Path, settings):

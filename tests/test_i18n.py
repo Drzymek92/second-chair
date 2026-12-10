@@ -38,7 +38,15 @@ from recruiter_copilot.models import (
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "recruiter_copilot"
 STATIC = SRC / "static"
-PAGES = ("home.html", "job.html", "cockpit.html")
+PAGES = (
+    "home.html",
+    "job.html",
+    "cockpit.html",
+    "settings.html",  # settings: #2372
+    "interviews.html",  # W6a (#2371): the top bar's new pages
+    "candidates.html",
+    "templates.html",
+)
 SCRIPTS = ("workspace.js", "i18n.js")
 EN = ui_i18n.catalogue("en")
 PL = ui_i18n.catalogue("pl")
@@ -106,6 +114,8 @@ def test_polish_is_not_a_copy_of_english() -> None:
         "home.tpl_plan",
         "job.title_tpl",
         "task.failed_error",
+        "cd.cv",  # #2375: "CV" in both
+        "nav.menu",  # W6a: "Menu" in both
     }, same
 
 
@@ -125,11 +135,16 @@ DYNAMIC_PREFIXES = {  # t(prefix + value): every value the code can pass
     "speaker.": ("interviewer", "candidate", "unknown"),
     "section.": prep.PLAN_SECTIONS,
     "ivstatus.": ("no transcript", "transcript", "report"),
+    "ivstate.": ("prepared", "consent recorded", "captured", "analysed"),  # W6a (#2371)
     "display.theme.": ("system", "light", "dark", "contrast"),
     "display.size.": ("s", "m", "l", "xl"),
     "display.font.": ("sans", "serif", "mono"),
     "ui_lang.": ui_i18n.UI_LANGS,
     "home.step": ("1", "2", "3", "4", "5"),
+    "cvw.cue_": ("contact", "linkedin", "consent", "dates"),  # #2375 (heading/title: as written)
+    "sp.key_state.": ("none", "memory", "remembered", "env"),  # #2372 Settings page
+    "sp.runs.": ("local", "api"),
+    "sp.key_": ("anthropic", "openai"),
 }
 
 
@@ -338,6 +353,8 @@ _RAISERS = {
     "SessionNotFound",
     "NoFreePort",
     "IllegalTransition",
+    "DocumentNotFound",  # #2375
+    "InterviewExists",  # W6a (#2371)
 }
 _SERVER_FILES = (
     "workspace_app.py",

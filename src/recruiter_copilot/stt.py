@@ -25,15 +25,17 @@ Three measured behaviours are preserved, and undoing any of them regresses a rea
 from __future__ import annotations
 
 import logging
+import re
 import time
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 
 from .audio import Segment
-from .config import Settings
+from .config import Settings, route_problem, settings_for
 from .models import Languages, Session, Speaker, TranscriptLine
 
 logger = logging.getLogger("recruiter_copilot.stt")
@@ -58,6 +60,120 @@ class LanguagePolicy:
         return len(self.candidates) > 1
 
 
+@dataclass(frozen=True)
+class DecodedPiece:
+    """One Whisper segment inside a decoded buffer (#2379): its scores and the audio's level.
+
+    ``start``/``end`` are seconds from the start of the decoded buffer; ``rms`` is the linear RMS
+    of those samples (float audio, the same unit as ``VAD_SPEECH_MIN_RMS``)."""
+
+    start: float
+    end: float
+    text: str
+    language: str
+    avg_logprob: float = 0.0
+    no_speech_prob: float = 0.0
+    rms: float = 0.0
+    # Silero VAD speech share of the piece's window; measured only for a silence-phrase piece
+    # whose no-speech/RMS checks did not already fire (None = not measured).
+    speech_fraction: float | None = None
+
+    def as_record(self) -> dict[str, object]:
+        """The raw record of a dropped piece (JSON-ready; text included — a listed phrase)."""
+        return {
+            "t_start": round(self.start, 3),
+            "t_end": round(self.end, 3),
+            "text": self.text,
+            "lang": self.language,
+            "no_speech_prob": round(self.no_speech_prob, 4),
+            "rms": round(self.rms, 5),
+            "speech_fraction": (
+                None if self.speech_fraction is None else round(self.speech_fraction, 3)
+            ),
+        }
+
+
+# ── #2379: Whisper silence hallucinations on the candidate channel ────────────────────────
+# Phrases Whisper emits over silence / non-speech (subtitle credits seen in its training data).
+# Field test 12-01 (F7): 5 of 62 candidate lines. Only phrases a candidate would not plausibly
+# say as a whole answer are listed — no bare "Dziękuję." / "Thank you." — and a listed phrase is
+# dropped only when its audio ALSO looks like silence (``is_silence_hallucination``).
+SILENCE_PHRASES: tuple[str, ...] = (
+    "Dzięki za oglądanie!",
+    "Dziękuję za oglądanie!",
+    "Dziękuję za uwagę.",
+    "Wszystkie prawa zastrzeżone.",
+    "KONIEC",
+    "Napisy stworzone przez społeczność Amara.org",
+    "Thanks for watching!",
+    "Thank you for watching!",
+    "Subtitles by the Amara.org community",
+)
+# Whisper's own default ``no_speech_threshold``. Kept although large-v3-turbo (CTranslate2)
+# reported 0.000 on all 132 pieces of the 12-01 call — it costs nothing and fires on models
+# whose no-speech head works.
+SILENCE_NO_SPEECH_PROB = 0.6
+# The segmenter's absolute speech floor (``VAD_SPEECH_MIN_RMS`` default): below it is silence.
+SILENCE_MAX_RMS = 0.004
+# Silero VAD (shipped with faster-whisper) hears speech in less than half the piece's window.
+# 12-01: the hallucinated pieces sat on 0.025–0.062 RMS call-tab noise (speech level), so RMS
+# alone fired on 0 of 5; the speech share separated 4 of 5.
+SILENCE_MAX_SPEECH_FRACTION = 0.5
+
+_PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _norm_phrase(text: str) -> str:
+    text = unicodedata.normalize("NFC", text or "").casefold()
+    return " ".join(_PUNCT.sub(" ", text).split())
+
+
+_SILENCE_SET = frozenset(_norm_phrase(p) for p in SILENCE_PHRASES)
+
+
+def silence_phrase(text: str) -> bool:
+    """Is ``text`` exactly a listed silence phrase (case/punctuation-blind, repeats allowed)?"""
+    norm = _norm_phrase(text)
+    if not norm:
+        return False
+    if norm in _SILENCE_SET:
+        return True
+    return any(
+        norm == " ".join([p] * k) for p in _SILENCE_SET for k in (2, 3) if len(norm) > len(p)
+    )
+
+
+def looks_silent(piece: DecodedPiece) -> bool:
+    """The audio side of the gate: no-speech head, OR RMS under the floor, OR little VAD speech."""
+    return (
+        piece.no_speech_prob >= SILENCE_NO_SPEECH_PROB
+        or piece.rms < SILENCE_MAX_RMS
+        or (
+            piece.speech_fraction is not None
+            and piece.speech_fraction < SILENCE_MAX_SPEECH_FRACTION
+        )
+    )
+
+
+def is_silence_hallucination(piece: DecodedPiece) -> bool:
+    """Drop only when BOTH hold: the text is a listed phrase and the audio looks like silence."""
+    return silence_phrase(piece.text) and looks_silent(piece)
+
+
+def drop_silence_hallucinations(result: DecodedSegment) -> DecodedSegment:
+    """``result`` minus its silence-hallucination pieces; the removed ones go to ``dropped``.
+
+    A result without pieces (the api provider) is returned unchanged."""
+    if not result.pieces:
+        return result
+    dropped = tuple(p for p in result.pieces if is_silence_hallucination(p))
+    if not dropped:
+        return result
+    kept = tuple(p for p in result.pieces if p not in dropped)
+    text = " ".join(p.text for p in kept if p.text).strip()
+    return replace(result, text=text, pieces=kept, dropped=result.dropped + dropped)
+
+
 @dataclass
 class DecodedSegment:
     """A decoded segment plus the measurements that justify the decode path taken."""
@@ -71,6 +187,11 @@ class DecodedSegment:
     languages: tuple[str, ...] = ()
     decode_passes: int = 1
     avg_logprob: float = 0.0
+    # #2379: the local provider's pieces (buffer-relative times); ``dropped`` = pieces removed
+    # from ``text`` as silence hallucinations — the raw record of what Whisper produced and was
+    # not shown (``transcribe_segments`` moves their times onto the call clock).
+    pieces: tuple[DecodedPiece, ...] = ()
+    dropped: tuple[DecodedPiece, ...] = ()
 
     @property
     def realtime_factor(self) -> float:
@@ -467,6 +588,17 @@ class LocalWhisperProvider:
         for p in pieces:
             if p[4] and p[4] not in used:
                 used.append(p[4])
+        n = len(audio)
+        decoded_pieces = []
+        for p in pieces:
+            chunk = audio[max(0, int(p[0] * sr)) : min(n, int(p[1] * sr))] if sr else audio[:0]
+            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            piece = DecodedPiece(p[0], p[1], p[3], p[4], p[2], p[5], rms)
+            # #2379: the VAD share is measured only where it can change a decision — a listed
+            # phrase the cheap checks did not already call silent (rare; CPU, milliseconds)
+            if silence_phrase(piece.text) and not looks_silent(piece) and chunk.size:
+                piece = replace(piece, speech_fraction=self.speech_fraction(chunk))
+            decoded_pieces.append(piece)
         return DecodedSegment(
             text=text,
             language=language,
@@ -477,12 +609,30 @@ class LocalWhisperProvider:
             languages=tuple(used) or (language,),
             decode_passes=passes,
             avg_logprob=weighted_avg_logprob([(p[0], p[1], p[2]) for p in pieces]),
+            pieces=tuple(decoded_pieces),
         )
 
-    # -- decoding primitives; a piece is (start, end, avg_logprob, text, language) --
+    def speech_fraction(self, audio: np.ndarray) -> float:
+        """#2379: share of 32 ms frames Silero VAD scores as speech (p >= 0.5), CPU.
+
+        Raw frame probabilities, NOT ``get_speech_timestamps``: its 2 s merge + 400 ms padding
+        turn any speech-like blip in a 2 s piece into "all speech" (12-01: 0.94–1.00 on pieces
+        whose frame share was 0.02–0.59)."""
+        from faster_whisper.vad import get_vad_model  # noqa: PLC0415 — local profile only
+
+        audio = np.asarray(audio, dtype=np.float32).flatten()
+        if not audio.size:
+            return 0.0
+        window = 512
+        padded = np.pad(audio, (0, (-audio.size) % window))
+        probs = np.asarray(get_vad_model()(padded), dtype=np.float32).reshape(-1)
+        return float((probs >= 0.5).mean()) if probs.size else 0.0
+
+    # -- decoding primitives; a piece is (start, end, avg_logprob, text, language,
+    #    no_speech_prob) — #2379 added the last field --
     def _decode_once(
         self, audio: np.ndarray, language: str, offset: float = 0.0
-    ) -> list[tuple[float, float, float, str, str]]:
+    ) -> list[tuple[float, float, float, str, str, float]]:
         kwargs: dict[str, object] = {
             "beam_size": self.settings.stt_beam_size,
             "language": language,
@@ -493,20 +643,27 @@ class LocalWhisperProvider:
             kwargs["initial_prompt"] = prompt
         segments_iter, _info = self.model.transcribe(audio, **kwargs)  # type: ignore[attr-defined]
         return [
-            (s.start + offset, s.end + offset, float(s.avg_logprob), s.text.strip(), language)
+            (
+                s.start + offset,
+                s.end + offset,
+                float(s.avg_logprob),
+                s.text.strip(),
+                language,
+                float(getattr(s, "no_speech_prob", 0.0) or 0.0),
+            )
             for s in segments_iter
         ]
 
     def _decode_rescored(
         self, audio: np.ndarray, languages: tuple[str, ...]
-    ) -> tuple[list[tuple[float, float, float, str, str]], str, int]:
+    ) -> tuple[list[tuple[float, float, float, str, str, float]], str, int]:
         """Decode the whole buffer once per language and keep the better score.
 
         Kept because it is the honest comparison for ``split``, and it repairs a straddling
         segment — but it still picks ONE language, so on 70%-secondary audio it translates the
         primary half. ``split`` is the default for that reason.
         """
-        best: list[tuple[float, float, float, str, str]] = []
+        best: list[tuple[float, float, float, str, str, float]] = []
         best_lang, best_score, passes = languages[0], -float("inf"), 0
         for lang in languages:
             pieces = self._decode_once(audio, lang)
@@ -518,14 +675,14 @@ class LocalWhisperProvider:
 
     def _decode_split(
         self, audio: np.ndarray, spans: list[LanguageSpan], policy: LanguagePolicy
-    ) -> tuple[list[tuple[float, float, float, str, str]], str, int]:
+    ) -> tuple[list[tuple[float, float, float, str, str, float]], str, int]:
         """Cut the AUDIO at the detected switch and decode each side in its own language.
 
         Segmentation is not touched — the caller's segment keeps its start/end and stays one
         transcript line. The reported language is whichever covers the most audio.
         """
         sr = self.settings.sample_rate
-        out: list[tuple[float, float, float, str, str]] = []
+        out: list[tuple[float, float, float, str, str, float]] = []
         passes = 0
         for span in spans:
             chunk = audio[int(span.t0 * sr) : int(span.t1 * sr)]
@@ -758,13 +915,30 @@ def build_stt_provider(settings: Settings, session: Session | None = None) -> St
     return LocalWhisperProvider(settings, bias_prompts=bias_prompts)
 
 
+def build_feature_stt(
+    settings: Settings, feature: str, session: Session | None = None
+) -> SttProvider:
+    """W3b: the STT provider for ``feature`` (``stt_live`` / ``stt_posthoc``) — the D12 builder on
+    ``config.settings_for``'s copy. A cloud route without an OpenAI-compatible key → ValueError
+    naming why (Anthropic has no transcription endpoint); never a silent local fallback."""
+    problem = route_problem(settings, feature)
+    if problem:
+        raise ValueError(problem)
+    return build_stt_provider(settings_for(settings, feature), session)
+
+
 def transcribe_segments(
     segments: list[Segment],
     provider: SttProvider,
     policy: LanguagePolicy,
     on_line: object | None = None,
 ) -> tuple[list[TranscriptLine], list[DecodedSegment]]:
-    """Decode every segment into transcript lines, preserving timing and speaker tags."""
+    """Decode every segment into transcript lines, preserving timing and speaker tags.
+
+    #2379: on the CANDIDATE channel a piece that is a listed silence phrase over silent-looking
+    audio is removed from the line (``drop_silence_hallucinations``); what was removed stays in
+    the returned ``DecodedSegment.dropped`` and in one INFO log record per piece.
+    """
     lines: list[TranscriptLine] = []
     decoded: list[DecodedSegment] = []
     # #2063: a provider with role-aware settings on gets the segment's role; otherwise plain decode
@@ -774,6 +948,26 @@ def transcribe_segments(
             result = provider.decode_role(seg.to_float32(), policy, seg.speaker)  # type: ignore[attr-defined]
         else:
             result = provider.decode(seg.to_float32(), policy)
+        if seg.speaker is Speaker.CANDIDATE:
+            result = drop_silence_hallucinations(result)
+            if result.dropped:  # the raw record carries call-clock times
+                shifted = tuple(
+                    replace(p, start=seg.start + p.start, end=seg.start + p.end)
+                    for p in result.dropped
+                )
+                result = replace(result, dropped=shifted)
+            for piece in result.dropped:
+                rec = piece.as_record()
+                logger.info(
+                    "dropped a candidate silence phrase %r at %.1f-%.1f s "
+                    "(no_speech %.3f, rms %.5f, speech share %s)",
+                    rec["text"],
+                    rec["t_start"],
+                    rec["t_end"],
+                    rec["no_speech_prob"],
+                    rec["rms"],
+                    rec["speech_fraction"],
+                )
         decoded.append(result)
         if not result.text:
             continue

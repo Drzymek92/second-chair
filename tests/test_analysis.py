@@ -506,8 +506,9 @@ def test_all_asked_without_saves_falls_back_to_the_matcher(sample_session, tmp_p
 
 def test_mixed_saved_and_unsaved_questions(sample_session, tmp_path, monkeypatch):
     """(c) q1 and q4 saved, the rest only asked: saved spans for q1/q4, matcher spans for the rest.
-    The matcher never sees the saved questions or their lines, and a matcher span stops at the next
-    saved span instead of swallowing it (q3's span must not run on into q4's saved answer)."""
+    The matcher never sees the saved questions' lines and can never propose a saved question (#2381:
+    it scores against the whole bank with the saved ones closed), and a matcher span stops at the
+    next saved span instead of swallowing it (q3's span must not run on into q4's saved answer)."""
     from recruiter_copilot import analysis
 
     lines = _mock_transcript()
@@ -520,16 +521,17 @@ def test_mixed_saved_and_unsaved_questions(sample_session, tmp_path, monkeypatch
     real = analysis.propose_all
 
     def _spy(matcher_lines, questions, **kw):
-        seen["qids"] = {q.id for q in questions}
-        seen["states"] = {q.state.value for q in questions}
+        seen["open"] = {q.id for q in questions if q.state.value == "pending"}
+        seen["closed"] = {q.id for q in questions if q.state.value != "pending"}
         seen["texts"] = {ln.text for ln in matcher_lines}
         return real(matcher_lines, questions, **kw)
 
     monkeypatch.setattr(analysis, "propose_all", _spy)
     answers = analysis.assign_answers(session, lines)
 
-    assert seen["qids"] == {"q2", "q3", "q5", "q6"}
-    assert seen["states"] == {"pending"}
+    assert seen["open"] == {"q2", "q3", "q5", "q6"}
+    assert seen["closed"] == {"q1", "q4"}  # in the index (its IDF) but never proposable
+    assert all(q.state.value == "asked" for q in session.questions)  # not mutated
     assert not seen["texts"] & {lines[i].text for i in (0, 1, 6)}  # saved regions withheld
     assert lines[7].text in seen["texts"]
     assert {k: _texts(v) for k, v in answers.items()} == {

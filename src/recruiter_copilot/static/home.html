@@ -11,8 +11,8 @@
 <script src="/static/workspace.js"></script>
 </head>
 <body>
+<div id="topbar" data-topbar="home"></div>
 <header class="top">
-  <span class="brand" id="brand">Second Chair</span>
   <h1 data-i18n="home.h1">Workspace</h1>
   <span class="sub" id="root-path" data-i18n="common.loading">Loading…</span>
   <div class="toolbar" id="display-host"></div>
@@ -24,6 +24,7 @@
     <div>
       <section class="card" aria-labelledby="jobs-h">
         <h2 id="jobs-h" data-i18n="home.jobs_h">Jobs and interviews</h2>
+        <p class="status" id="home-status" role="status"></p>
         <div id="jobs" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
       </section>
     </div>
@@ -55,10 +56,10 @@
           <p class="status" id="nj-status" role="status"></p>
         </form>
       </section>
+      <!-- W6a (#2371): the list, Show and Delete moved to the Templates page; a count + link here -->
       <section class="card" aria-labelledby="tpl-h">
         <h2 id="tpl-h" data-i18n="home.tpl_h">Templates</h2>
-        <div id="templates"><p class="empty" data-i18n="common.loading">Loading…</p></div>
-        <p class="status" id="tpl-status" role="status"></p>
+        <p class="meta" id="templates"><span data-i18n="common.loading">Loading…</span></p>
       </section>
       <section class="card" aria-labelledby="rep-h">
         <h2 id="rep-h" data-i18n="home.rep_h">Reports</h2>
@@ -90,21 +91,30 @@ function reportLinksHtml(iv) {
   return iv.reports.map((r) => '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">' +
     escapeHtml(r.name) + '</a>').join("<br>");
 }
+// G39: Rename… on the home row — the Interviews page's action (the same dialog, the same route);
+// disabled while a cockpit serves the interview (the route refuses it too).
+function rowActionsHtml(job, iv) {
+  return '<span class="row-acts"><button type="button" class="small" data-act="rename" data-job="' +
+    escapeHtml(job.slug) + '" data-iv="' + escapeHtml(iv.name) + '"' + (iv.served ? ' disabled' : '') + '>' +
+    escapeHtml(t("iv.rename")) + '</button></span>';
+}
 function interviewRowsHtml(job) {
   if (!job.interviews.length) {
     return '<p class="empty">' + escapeHtml(t("home.iv_empty")) + '</p>';
   }
   const rowsHtml = job.interviews.map((iv) =>
-    '<tr><td data-label="' + escapeHtml(t("col.date")) + '">' + escapeHtml(iv.date) + '</td>' +
+    '<tr data-iv-row="' + escapeHtml(job.slug + "/" + iv.name) + '"><td data-label="' + escapeHtml(t("col.date")) + '">' + escapeHtml(iv.date) + '</td>' +
     '<td data-label="' + escapeHtml(t("col.candidate")) + '">' + escapeHtml(iv.candidate) + '</td>' +
     '<td data-label="' + escapeHtml(t("col.status")) + '">' + statusChipHtml(iv) + '</td>' +
     '<td data-label="' + escapeHtml(t("col.consent")) + '">' + consentChipHtml(iv) + '</td>' +
-    '<td data-label="' + escapeHtml(t("col.reports")) + '">' + reportLinksHtml(iv) + '</td></tr>').join("");
+    '<td data-label="' + escapeHtml(t("col.reports")) + '">' + reportLinksHtml(iv) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.actions")) + '">' + rowActionsHtml(job, iv) + '</td></tr>').join("");
   return '<table class="iv"><thead><tr><th scope="col">' + escapeHtml(t("col.date")) + '</th>' +
     '<th scope="col">' + escapeHtml(t("col.candidate")) + '</th>' +
     '<th scope="col">' + escapeHtml(t("col.status")) + '</th>' +
     '<th scope="col">' + escapeHtml(t("col.consent")) + '</th>' +
-    '<th scope="col">' + escapeHtml(t("col.reports")) + '</th></tr></thead><tbody>' +
+    '<th scope="col">' + escapeHtml(t("col.reports")) + '</th>' +
+    '<th scope="col">' + escapeHtml(t("col.actions")) + '</th></tr></thead><tbody>' +
     rowsHtml + '</tbody></table>';
 }
 function jobLangsHtml(job) {
@@ -133,21 +143,13 @@ function renderJobs() {
     interviewRowsHtml(job) + '</li>').join("") + '</ul>';
 }
 
+// W6a (#2371): the templates live on their own page — here a count and the link
 function renderTemplates() {
   const host = document.getElementById("templates");
-  if (!WS.templates.length) {
-    host.innerHTML = '<p class="empty">' + escapeHtml(t("home.tpl_empty")) + '</p>';
-    return;
-  }
-  host.innerHTML = '<ul class="plain">' + WS.templates.map((tp) =>
-    '<li class="item" data-tpl="' + escapeHtml(tp.slug) + '"><div class="top"><h3>' + escapeHtml(tp.name) + '</h3>' +
-    '<span class="meta">' + escapeHtml(t("count.questions", { n: tp.questions })) +
-    (tp.has_plan ? escapeHtml(t("home.tpl_plan")) : '') + '</span></div>' +
-    '<div class="actions"><button type="button" class="small" data-act="show" data-tpl="' + escapeHtml(tp.slug) + '" aria-expanded="false">' +
-    escapeHtml(t("common.show")) + '</button>' +
-    '<button type="button" class="small danger" data-act="delete" data-tpl="' + escapeHtml(tp.slug) + '">' +
-    escapeHtml(t("home.tpl_delete")) + '</button></div>' +
-    '<div class="tpl-body" hidden></div></li>').join("") + '</ul>';
+  host.innerHTML = (WS.templates.length
+    ? escapeHtml(t("count.templates", { n: WS.templates.length })) + ' · '
+    : escapeHtml(t("home.tpl_empty")) + ' ') +
+    '<a href="/templates" id="home-tpl-link">' + escapeHtml(t("home.tpl_manage")) + '</a>';
 }
 
 function renderReports() {
@@ -178,8 +180,10 @@ function renderNewJobLanguages() {
   const p = document.getElementById("nj-primary");
   const s = document.getElementById("nj-secondary");
   const a = document.getElementById("nj-assess");
+  // #2372: until the recruiter picks, the Settings page's default languages (else pl + en)
   const cur = p.options.length
-    ? { primary: p.value, secondary: s.value, assess_language: a.value } : NJ_DEFAULT;
+    ? { primary: p.value, secondary: s.value, assess_language: a.value }
+    : ((WS.defaults && WS.defaults.languages) || NJ_DEFAULT);
   fillLanguageSelects(p, s, a, cur);
 }
 
@@ -222,45 +226,22 @@ document.getElementById("new-job").addEventListener("submit", async (ev) => {
   }
 });
 
-document.getElementById("templates").addEventListener("click", async (ev) => {
-  const b = ev.target.closest("button[data-act]");
-  if (!b) return;
-  const slug = b.dataset.tpl;
-  const item = b.closest("li[data-tpl]");
-  const st = document.getElementById("tpl-status");
-  if (b.dataset.act === "show") {
-    const body = item.querySelector(".tpl-body");
-    if (!body.hidden) {
-      body.hidden = true;
-      b.setAttribute("aria-expanded", "false");
-      b.textContent = t("common.show");
-      return;
-    }
-    try {
-      const tp = await api("GET", "/api/templates/" + encodeURIComponent(slug));
-      const lang = (tp.languages && tp.languages.primary) || "en";
-      body.innerHTML = '<ol class="tpl-qs">' + tp.questions.map((q) =>
-        '<li>' + escapeHtml((q.text && (q.text[lang] || Object.values(q.text)[0])) || q.id) + '</li>').join("") + '</ol>';
-      body.hidden = false;
-      b.setAttribute("aria-expanded", "true");
-      b.textContent = t("common.hide");
-    } catch (e) {
-      setStatus(st, "err", errText(e));
-    }
-    return;
-  }
-  if (b.dataset.act === "delete") {
-    const ok = await confirmDialog(t("home.tpl_del_title"), t("home.tpl_del_body"), t("home.tpl_del_confirm"),
-      "templates/" + slug + ".json");
-    if (!ok) return;
-    try {
-      await api("DELETE", "/api/templates/" + encodeURIComponent(slug));
-      setStatus(st, "ok", t("home.tpl_deleted"));
-      await refresh();
-    } catch (e) {
-      setStatus(st, "err", errText(e));
-    }
-  }
+// G39: rename from a home row — the Interviews page's flow (W6a dialog + route), then re-render
+document.getElementById("jobs").addEventListener("click", async (ev) => {
+  const b = ev.target.closest('button[data-act="rename"]');
+  if (!b || !WS) return;
+  const job = WS.jobs.find((j) => j.slug === b.dataset.job);
+  const iv = job && job.interviews.find((i) => i.name === b.dataset.iv);
+  if (!iv) return;
+  const st = document.getElementById("home-status");
+  try {
+    const r = await renameInterview(job.slug, iv);
+    if (!r) return;
+    await refresh();
+    setStatus(st, "ok", t("rn.done", { name: r.interview.candidate, folder: r.name }));
+    const again = document.querySelector('[data-iv-row="' + CSS.escape(job.slug + "/" + r.name) + '"] [data-act="rename"]');
+    if (again) again.focus();
+  } catch (e) { setStatus(st, "err", errText(e)); }
 });
 
 // #2062: a language switch re-renders in place — no reload, no refetch

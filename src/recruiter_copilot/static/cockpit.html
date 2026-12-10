@@ -181,12 +181,30 @@ window.cockpitPrefs = (function () {
   .disclosure {
     width: 100%; margin: 0; font-size: var(--fs-xs); color: var(--muted);
   }
+  /* W6a (#2371): the way back to the workspace home — only when opened from one (GET /nav) */
+  .home-nav { width: 100%; min-width: 0; }
+  .home-nav ol {
+    list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 6px;
+    font-size: var(--fs-sm); color: var(--muted);
+  }
+  .home-nav li { min-width: 0; overflow-wrap: anywhere; }
+  .home-nav li + li::before { content: "›"; margin-right: 6px; }
+  .home-nav li[aria-current="page"] { color: var(--ink); font-weight: 600; }
+  #gate .home-nav { margin-bottom: 12px; }
   .disclosure strong { color: var(--ink); }
   .egress {
     display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px;
     background: var(--chip-bg); font-size: var(--fs-2xs);
   }
   .egress.out { background: var(--warn-bg); color: var(--warn-ink); }
+  /* W3b (SI1): live transcription in the cloud — a persistent bar, before and during capture */
+  .audio-out {
+    position: sticky; top: 0; z-index: 30; margin: 0; padding: 8px 20px;
+    background: var(--warn-bg); color: var(--warn-ink); font-weight: 600;
+    font-size: var(--fs-sm, 0.9rem); border-bottom: 2px solid var(--warn-ink);
+    overflow-wrap: anywhere;
+  }
+  #analyse-cloud .inline { display: flex; gap: 6px; align-items: flex-start; overflow-wrap: anywhere; }
   /* #2022 two columns split by a draggable separator; --split = question-bank width, % of the row */
   main {
     display: grid; column-gap: 0; padding: 16px 20px;
@@ -255,6 +273,18 @@ window.cockpitPrefs = (function () {
     padding: 12px 0 2px; border-top: 1px solid var(--line);
   }
   #proposals, #pack-answers { max-height: 30vh; }
+  /* #2066 save nudge: a one-click chip for the previously asked question with no saved span,
+     and "Save all unsaved (N)" once capture is stopped — both in the sticky bank header */
+  .save-help { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 0 0 10px; }
+  .save-help[hidden], .nudge[hidden], #save-all[hidden] { display: none; }
+  .nudge {
+    display: inline-flex; align-items: stretch; max-width: 100%; border: 1px solid var(--asked);
+    border-radius: 999px; background: var(--warn-bg); overflow: hidden;
+  }
+  .nudge button { border: 0; border-radius: 0; background: transparent; color: var(--warn-ink); }
+  .nudge #nudge-save { font-weight: 600; overflow-wrap: anywhere; text-align: left; }
+  .nudge #nudge-dismiss { border-left: 1px solid var(--asked); padding: 0 10px; font-size: 1.05em; line-height: 1; }
+  .nudge button:hover:not(:disabled) { background: var(--accent-soft); color: var(--ink); }
   .counts { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; padding: 0; list-style: none; }
   .counts li {
     display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs);
@@ -280,6 +310,19 @@ window.cockpitPrefs = (function () {
   .q .top { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
   .q .qid { font-variant: small-caps; color: var(--muted); font-size: var(--fs-xs); letter-spacing: .03em; }
   .q .state-badge { font-size: var(--fs-2xs); font-weight: 650; text-transform: uppercase; letter-spacing: .06em; }
+  /* #2373: the question's type, a small chip beside its id (a coloured dot per type) */
+  .q .q-ident { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
+  .q .kind-chip {
+    font-size: var(--fs-2xs); font-weight: 600; padding: 0 7px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--ink); white-space: nowrap;
+  }
+  .q .kind-chip::before {
+    content: ""; display: inline-block; width: .55em; height: .55em; border-radius: 50%;
+    margin-right: 4px; background: var(--accent);
+  }
+  .q .kind-chip[data-kind="technical"]::before { background: var(--answered); }
+  .q .kind-chip[data-kind="knowledge"]::before { background: var(--candidate); }
+  .q .kind-chip[data-kind="behavioural"]::before { background: var(--asked); }
   .q[data-state="pending"] .state-badge { color: var(--pending); }
   .q[data-state="asked"] .state-badge { color: var(--asked); }
   .q[data-state="answered"] .state-badge { color: var(--answered); }
@@ -462,7 +505,8 @@ window.cockpitPrefs = (function () {
   #live-saved .note strong { color: var(--answered); }
   .analyse-cmd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
   .analyse-cmd code {
-    flex: 1 1 auto; min-width: 0; overflow-x: auto; white-space: nowrap;
+    /* W3b: wraps anywhere — a long bundle path + --send-candidate-docs never widens the column */
+    flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
     background: var(--chip-bg); padding: 6px 9px; border-radius: 7px;
     font-family: var(--stack-mono); font-size: var(--fs-sm);
   }
@@ -477,8 +521,11 @@ window.cockpitPrefs = (function () {
 </head>
 <body>
 <a class="visually-hidden" href="#transcript-panel" data-i18n="cockpit.skip">Skip to transcript</a>
+<!-- W3b (SI1): live transcription in the cloud → this stays on screen before and during capture -->
+<p class="audio-out" id="audio-out" role="status" hidden></p>
 
 <div id="gate" hidden role="alertdialog" aria-labelledby="gate-h" aria-describedby="gate-d">
+  <nav class="home-nav" id="gate-home-nav" hidden data-i18n-attr="aria-label=nav.crumbs" aria-label="You are here"></nav>
   <h2 id="gate-h" data-i18n="gate.h">Consent required</h2>
   <p id="gate-d" data-i18n="gate.d">This session cannot be opened until the candidate's recording consent is recorded
     in the session bundle (D18). Recording and analysis stay blocked until then.</p>
@@ -488,6 +535,7 @@ window.cockpitPrefs = (function () {
 
 <div id="app" hidden>
   <header>
+    <nav class="home-nav" id="home-nav" hidden data-i18n-attr="aria-label=nav.crumbs" aria-label="You are here"></nav>
     <span class="brand" id="brand">Second Chair</span>
     <h1 id="job-title">&hellip;</h1>
     <span class="sub" id="candidate"></span>
@@ -515,6 +563,16 @@ window.cockpitPrefs = (function () {
         <div class="bank-head">
           <h2 id="tracker-h" data-i18n="tracker.h">Question bank</h2>
           <ul class="counts" id="counts" data-i18n-attr="aria-label=tracker.counts" aria-label="Question state counts"></ul>
+          <!-- #2066: nothing here saves on its own (D16) — each button is one click on the save path -->
+          <div class="save-help" id="save-help" hidden>
+            <div class="nudge" id="save-nudge" hidden>
+              <button type="button" id="nudge-save"></button>
+              <button type="button" id="nudge-dismiss" data-i18n-attr="aria-label=nudge.dismiss;title=nudge.dismiss"
+                      aria-label="Dismiss" title="Dismiss"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <button type="button" id="save-all" class="primary" hidden></button>
+          </div>
+          <p class="visually-hidden" id="nudge-announce" aria-live="polite"></p>
         </div>
         <ol class="questions" id="questions"></ol>
       </div>
@@ -528,7 +586,7 @@ window.cockpitPrefs = (function () {
 
     <div id="side-panel">
       <section id="live-panel" aria-labelledby="live-h">
-        <h2 id="live-h"><span data-i18n="live.h">Live capture</span> <span class="sub" data-i18n="live.sub">(mic + call tab → this machine only)</span></h2>
+        <h2 id="live-h"><span data-i18n="live.h">Live capture</span> <span class="sub" id="live-sub" data-i18n="live.sub">(mic + call tab → this machine only)</span></h2>
         <div class="live-controls">
           <button id="live-start" type="button" class="primary" data-i18n="live.start">Start live capture</button>
           <button id="live-stop" type="button" disabled data-i18n="live.stop">Stop</button>
@@ -564,6 +622,11 @@ window.cockpitPrefs = (function () {
           <p class="note"><strong data-i18n="live.saved">Transcript saved.</strong>
             <span id="live-saved-path"></span></p>
           <p class="note sub" data-i18n="live.run_analysis">Run the post-call analysis on this session (loopback, local):</p>
+          <!-- W3b (SI1): a cloud analysis sends the candidate documents only with this per-run tick -->
+          <div id="analyse-cloud" hidden>
+            <p class="note" id="analyse-cloud-note"></p>
+            <label class="inline"><input type="checkbox" id="analyse-docs"> <span id="analyse-docs-label"></span></label>
+          </div>
           <div class="analyse-cmd">
             <code id="analyse-cmd" tabindex="0"></code>
             <button id="analyse-copy" type="button" data-i18n="live.copy">Copy</button>
@@ -672,14 +735,35 @@ function fmtStamp(t) {
   return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0");
 }
 
+// W3b (SI1): the persistent "audio leaves this machine" banner — shown whenever live
+// transcription is routed to the cloud, from the consent gate on, so before and during capture
+function renderAudioOut(d) {
+  const el = $("audio-out");
+  const on = !!(d && d.stt_live_cloud);
+  el.hidden = !on;
+  el.textContent = on
+    ? t("cockpit.audio_out", { provider: d.stt_live.provider, model: d.stt_live.model })
+    : "";
+  // the live panel's subtitle must not say "this machine only" when the audio goes out
+  const sub = $("live-sub");
+  if (sub) {
+    sub.dataset.i18n = on ? "live.sub_cloud" : "live.sub";
+    sub.textContent = t(sub.dataset.i18n);
+  }
+}
+
 function renderDisclosure(d, into) {
   if (!d) return;
+  renderAudioOut(d);
   const egress = d.data_left_machine
     ? '<span class="egress out">' + escapeHtml(t("cockpit.egress_out")) + '</span>'
     : '<span class="egress">' + escapeHtml(t("cockpit.egress_in")) + '</span>';
   const stt = escapeHtml(d.stt_provider) + (d.stt_model ? ' (' + escapeHtml(d.stt_model) + ')' : '');
   const chat = escapeHtml(d.chat_provider) + (d.chat_model ? ' (' + escapeHtml(d.chat_model) + ')' : '');
-  into.innerHTML =
+  const mode = d.mode
+    ? escapeHtml(t("cockpit.disc_mode")) + ' <strong>' + escapeHtml(t("sp.mode." + d.mode)) + '</strong> &middot; '
+    : '';
+  into.innerHTML = mode +
     escapeHtml(t("cockpit.disc_profile")) + ' <strong>' + escapeHtml(d.profile) + '</strong> &middot; ' +
     escapeHtml(t("cockpit.disc_stt")) + ' ' + stt +
     ' &middot; ' + escapeHtml(t("cockpit.disc_chat")) + ' ' + chat + egress;
@@ -700,8 +784,14 @@ function stateButtons(q) {
 
 function answerSpans(q) {
   if (!q.answer_spans || !q.answer_spans.length) return '';
+  // #2378: where the window started — the matched question line, or the click (fallback / older span)
+  const from = (s) => '<span class="span-from">' + escapeHtml(s.anchor_at != null
+    ? t("cockpit.span_from_question", { at: fmtStamp(s.anchor_at) })
+    : t("cockpit.span_from_click")) + '</span>' +
+    (s.pieces > 1 ? ' &middot; ' + escapeHtml(t("cockpit.span_reasked", { n: s.pieces })) : '');
   const items = q.answer_spans.map((s) =>
     '<li><div class="span-meta">' + fmtStamp(s.t_start) + '&ndash;' + fmtStamp(s.t_end) +
+    ' &middot; ' + from(s) +
     (s.saved_at ? ' &middot; ' + escapeHtml(t("cockpit.saved_at", { at: s.saved_at })) : '') + '</div>' +
     '<div class="span-text">' + escapeHtml(s.text) + '</div></li>').join("");
   return '<ul class="answers" aria-label="' + escapeHtml(t("cockpit.answers_for", { id: q.id })) + '">' + items + '</ul>';
@@ -718,7 +808,9 @@ function saveAnswerControl(q) {
   return '<button type="button" class="primary" data-action="save-answer" data-qid="' + escapeHtml(q.id) +
     '">' + escapeHtml(t("cockpit.save_answer")) + '</button>' +
     '<button type="button" data-action="pick-up-to" data-qid="' + escapeHtml(q.id) + '" data-asked-at="' +
-    q.asked_at + '">' + escapeHtml(t("cockpit.save_up_to")) + '</button>' + flag;
+    // #2378: lines are pickable from where the answer window starts (the anchored question line)
+    (q.asked_anchor_at != null && q.asked_anchor_at < q.asked_at ? q.asked_anchor_at : q.asked_at) +
+    '">' + escapeHtml(t("cockpit.save_up_to")) + '</button>' + flag;
 }
 
 function notesControl(q) {
@@ -758,8 +850,12 @@ function renderQuestions(questions) {
   $("questions").innerHTML = lastQuestions.map((q) => {
     const lang = q.assesses_language ? ' &middot; ' + escapeHtml(t("cockpit.language_check")) : '';
     const reqs = q.requirement_ids.length ? ' &middot; ' + escapeHtml(q.requirement_ids.join(", ")) : '';
+    // #2373: a small type chip next to the id (an older payload without "kind" → experience)
+    const kind = ["experience", "technical", "knowledge", "behavioural"].includes(q.kind) ? q.kind : "experience";
     return '<li class="q" data-state="' + q.state + '">' +
-      '<div class="top"><span class="qid">' + escapeHtml(q.id) + '</span>' +
+      '<div class="top"><span class="q-ident"><span class="qid">' + escapeHtml(q.id) + '</span>' +
+      '<span class="kind-chip" data-kind="' + kind + '" title="' + escapeHtml(t("q.kind_title")) + '">' +
+      escapeHtml(t("qkind." + kind)) + '</span></span>' +
       '<span class="state-badge">' + escapeHtml(t("state." + q.state)) + '</span></div>' +
       wordingHtml(q) +
       '<p class="meta">' + escapeHtml(q.intent) + reqs + lang + '</p>' +
@@ -800,6 +896,78 @@ function renderProposals(proposals) {
       '">' + escapeHtml(t("proposal.dismiss")) + '</button></div></li>';
   }).join("");
   el.scrollTop = top;
+}
+
+// ── #2066 save nudge (D16: a click applies, nothing saves on its own) ─────────────────────────
+// The server says which previously asked question has no saved span (state.save_nudge) and which
+// asked questions are unsaved (state.unsaved). The chip shows while capture or replay runs too;
+// "Save all unsaved (N)" only once nothing is running (at/after Stop). A dismissed chip stays
+// dismissed for that question (UI state only, never stored); each chip is announced once.
+const nudgeDismissed = new Set();
+let nudgeAnnounced = null;
+function renderSaveHelp(state) {
+  const n = state && state.save_nudge;
+  const qid = n && !nudgeDismissed.has(n.question_id) ? n.question_id : null;
+  const chip = $("save-nudge");
+  const btn = $("nudge-save");
+  chip.hidden = !qid;
+  if (qid) {
+    setText(btn, "nudge.save", { id: qid });
+    btn.dataset.qid = qid;
+    if (nudgeAnnounced !== qid) {
+      nudgeAnnounced = qid;
+      plainText($("nudge-announce"), t("nudge.announce", { id: qid }));
+    }
+  } else {
+    delete btn.dataset.qid;
+  }
+  const unsaved = (state && state.unsaved ? state.unsaved : []).length;
+  const running = live.running || replayOn || !!(state && state.replay && state.replay.running);
+  const all = $("save-all");
+  all.hidden = !(unsaved > 0 && !running);
+  if (!all.hidden) {
+    setText(all, "nudge.save_all", { n: unsaved });
+    all.title = t("nudge.save_all_title");
+  }
+  $("save-help").hidden = chip.hidden && all.hidden;
+  settleFocus();
+}
+// After the chip or Save all hides itself, keep keyboard focus on the saved question's own
+// Save button (no page or bank scroll), never dropped to <body>. The snapshot that hides it may
+// arrive before or after the click's reply, so the move waits for whichever comes last — and
+// only takes focus that the hidden button had (focus the interviewer moved elsewhere stays).
+let focusAfter = null;                     // { qid, el }: focus qid's Save once el is hidden
+function settleFocus() {
+  if (!focusAfter || !$(focusAfter.el).hidden) return;
+  const qid = focusAfter.qid;
+  focusAfter = null;
+  const a = document.activeElement;
+  if (a && a !== document.body && !$("save-help").contains(a)) return;
+  const b = qid && $("questions").querySelector('button[data-action="save-answer"][data-qid="' + CSS.escape(qid) + '"]');
+  if (b) b.focus({ preventScroll: true });
+}
+async function nudgeSave() {
+  const qid = $("nudge-save").dataset.qid;
+  if (!qid) return;
+  const r = await saveAnswer(qid);
+  if (!r.ok) return;
+  focusAfter = { qid: qid, el: "save-nudge" };
+  settleFocus();
+}
+function nudgeDismiss() {
+  const qid = $("nudge-save").dataset.qid;
+  if (!qid) return;
+  nudgeDismissed.add(qid);
+  focusAfter = { qid: qid, el: "save-nudge" };
+  if (lastState) renderSaveHelp(lastState);
+}
+async function saveAll() {
+  const r = await postJson("/answers/save-unsaved", {});
+  if (!r.ok) return;
+  const body = await r.json().catch(() => ({}));
+  const first = body.saved && body.saved.length ? body.saved[0].question_id : null;
+  focusAfter = { qid: first, el: "save-all" };
+  settleFocus();
 }
 
 // D26: candidate questions answered from the recruiter's info pack — the section verbatim, or
@@ -1053,6 +1221,7 @@ function render(state) {
   renderTranscript(state.transcript);
   renderLive(state.live);
   syncReplay(state.replay);
+  renderSaveHelp(state);
 }
 
 // ── #2043 replay pill: the snapshot's `replay` says when the replay ends (or why it stopped) ──
@@ -1146,7 +1315,17 @@ function setLiveStatus(text, isError) {
 function renderSaved(saved) {
   const box = $("live-saved");
   if (!saved || !saved.session_dir) { box.hidden = true; return; }
-  const cmd = "second-chair analyse " + saved.session_dir;  // D27 command name
+  lastSaved = saved;
+  // W3b: analysis in the cloud → the per-run tick adds --send-candidate-docs (never by default)
+  const an = (lastState && lastState.disclosure && lastState.disclosure.analysis) || null;
+  const cloud = !!(an && an.backend === "cloud");
+  $("analyse-cloud").hidden = !cloud;
+  if (cloud) {
+    $("analyse-cloud-note").textContent = t("live.analyse_cloud", { provider: an.provider, model: an.model });
+    $("analyse-docs-label").textContent = t("live.analyse_docs", { provider: an.provider });
+  }
+  const docs = cloud && $("analyse-docs").checked ? " --send-candidate-docs" : "";
+  const cmd = "second-chair analyse " + saved.session_dir + docs;  // D27 command name
   const code = $("analyse-cmd");
   code.textContent = cmd;
   code.dataset.cmd = cmd;
@@ -1278,6 +1457,7 @@ async function startLive() {
     await attachSource(live.ctx, tab, "candidate");
     if (live.ctx.state === "suspended") await live.ctx.resume();
     live.running = true;
+    if (lastState) renderSaveHelp(lastState);   // #2066: Save all waits for Stop
     $("live-stop").disabled = false;
     $("live-stop").focus();                  // Start just disabled itself; keep keyboard focus in the panel
     setLiveStatus(t("live.streaming", { mode: live.mode }) + " · " + live.ctx.sampleRate + " Hz → " + TARGET_RATE + " Hz", false);
@@ -1316,6 +1496,7 @@ async function stopLive(reason) {
   setLiveStatus(reason ? { key: "live.stopped_why", vars: { reason: reason } } : { key: "live.stopped" }, false);
   $("live-start").disabled = false;
   $("live-start").focus();
+  if (lastState) renderSaveHelp(lastState);   // #2066: at Stop, offer "Save all unsaved (N)"
 }
 
 async function transition(qid, to) {
@@ -1396,7 +1577,39 @@ function toggleWording(qid) {
   restoreNotesFocus(saved);
 }
 
+// W6a (#2371): the way back to the workspace home this cockpit was opened from (GET /nav: the
+// home URL the workspace passed in this process's environment). A cockpit started by hand
+// (`second-chair serve <folder>`) has none, and shows no link — never a dead one.
+let homeNav = null;
+function homeNavHtml(nav) {
+  const items = ['<li><a href="' + escapeHtml(nav.workspace) + '">' + escapeHtml(t("nav.workspace")) + '</a></li>'];
+  if (nav.job) {
+    items.push('<li><a href="' + escapeHtml(nav.job) + '">' + escapeHtml(nav.job_title || t("job.h1")) + '</a></li>');
+  }
+  items.push('<li aria-current="page">' + escapeHtml(t("nav.cockpit")) + '</li>');
+  return '<ol>' + items.join("") + '</ol>';
+}
+function renderHomeNav() {
+  ["home-nav", "gate-home-nav"].forEach((id) => {
+    const el = $(id);
+    const show = !!(homeNav && homeNav.workspace);
+    el.hidden = !show;
+    el.innerHTML = show ? homeNavHtml(homeNav) : "";
+  });
+}
+async function loadHomeNav() {
+  try {
+    const r = await fetch("/nav");
+    const body = r.ok ? await r.json() : null;
+    homeNav = body && typeof body.workspace === "string" ? body : null;
+  } catch (e) {
+    homeNav = null;                            // no /nav (an older serve): no link
+  }
+  renderHomeNav();
+}
+
 async function boot() {
+  loadHomeNav();
   const r = await fetch("/session");
   if (r.status === 403) {
     const body = await r.json();
@@ -1453,8 +1666,12 @@ async function boot() {
     const btn = e.target.closest('button[data-action="dismiss-pack"]');
     if (btn) dismissPack(btn.dataset.key);
   });
+  $("nudge-save").addEventListener("click", () => nudgeSave());       // #2066
+  $("nudge-dismiss").addEventListener("click", () => nudgeDismiss());
+  $("save-all").addEventListener("click", () => saveAll());
   $("live-start").addEventListener("click", () => startLive());
   $("live-stop").addEventListener("click", () => stopLive(""));
+  $("analyse-docs").addEventListener("change", () => { if (lastSaved) renderSaved(lastSaved); });
   $("analyse-copy").addEventListener("click", async () => {
     const code = $("analyse-cmd");
     const cmd = code.dataset.cmd || code.textContent;
@@ -1598,9 +1815,12 @@ function initSettings(refreshSplit) {
 // static text by scI18n.apply(), the session view from the last snapshot, the split's value text.
 const refreshSplitLabel = initSettings(initSplit());
 let lastGate = null;
+let lastSaved = null;  // W3b: the last `saved` block, re-rendered when the docs tick changes
 window.scI18n.onChange(() => {
+  renderHomeNav();
   if (lastState) render(lastState);
   else if (lastGate) renderDisclosure(lastGate, $("gate-disclosure"));
+  if (lastSaved) renderSaved(lastSaved);
   syncNewLines();
   refreshSplitLabel();
 });

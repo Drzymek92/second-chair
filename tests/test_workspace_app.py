@@ -154,7 +154,10 @@ def test_api_profile_payloads_carry_the_si1_line(root: Path) -> None:
     app = create_workspace_app(Settings(profile=Profile.API), root, chat_factory=Chats())
     c = TestClient(app, base_url=BASE)
     line = c.get("/api/workspace").json()["disclosure"]["line"]
-    assert line.startswith("!! api profile") and "SI1" in line
+    # W3b: PROFILE=api is the cloud mode; the line names every cloud feature in use
+    assert line.startswith("!! cloud:") and "SI1" in line
+    assert "Post-call analysis" in line and "Live transcription" in line
+    assert "Answer matcher" not in line  # MATCHER_ROUTE=lexical: no model, nothing sent
 
 
 # ── uploads ─────────────────────────────────────────────────────────────────────────────────
@@ -263,6 +266,30 @@ def test_reports_are_served_read_only_from_inside_the_workspace(
     assert client.post(f"/report/{slug}/{name}/report_20261124_101010.html").status_code == 405
     listed = client.get(f"/api/jobs/{slug}").json()["interviews"][0]["reports"]
     assert {r["name"] for r in listed} >= {"report_20261124_101010.html"}
+
+
+def test_a_refused_analysis_shows_on_the_interview_row(client: TestClient, root: Path) -> None:
+    """#2381: `analyse` refused before any model call → the job page's interview row says why
+    (typed fields only); no record → None; a malformed record is ignored."""
+    from recruiter_copilot.llm import ANALYSIS_REFUSED_FILE
+
+    slug = new_job(client)
+    name = client.post(f"/api/jobs/{slug}/interviews", json={"candidate": "Ann Example"}).json()[
+        "name"
+    ]
+    folder = root / "jobs" / slug / "interviews" / name
+
+    def row() -> dict:
+        return client.get(f"/api/jobs/{slug}").json()["interviews"][0]
+
+    assert row()["analysis_refused"] is None
+    record = {"model": "qwen3:14b", "window": 4096, "need": 7334, "questions": ["q1", "q2"]}
+    record |= {"at": "2026-12-01T19:00:00", "extra": "<script>"}
+    (folder / ANALYSIS_REFUSED_FILE).write_text(json.dumps(record), encoding="utf-8")
+    shown = row()["analysis_refused"]
+    assert shown == {k: v for k, v in record.items() if k != "extra"}
+    (folder / ANALYSIS_REFUSED_FILE).write_text("[1, 2]", encoding="utf-8")
+    assert row()["analysis_refused"] is None
 
 
 # ── generate → poll → draft → edit → accept ─────────────────────────────────────────────────

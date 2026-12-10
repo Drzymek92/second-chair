@@ -1,0 +1,11 @@
+# Second Chair analyser model (D23 amended 12-01, #2381): qwen3:14b with a 16384-token window
+# BAKED in. Ollama's OpenAI endpoint ignores options.num_ctx, so the window must live in the model;
+# stock qwen3:14b loads at 4096 tokens and silently cut every analysis prompt of a real call.
+#
+# Build once (after `ollama pull qwen3:14b`):
+#   ollama create qwen3-16k:14b -f docker/ollama/qwen3-16k.Modelfile
+# Docker compose (this folder is mounted read-only at /modelfiles in the ollama service):
+#   docker compose exec ollama ollama pull qwen3:14b
+#   docker compose exec ollama ollama create qwen3-16k:14b -f /modelfiles/qwen3-16k.Modelfile
+FROM qwen3:14b
+PARAMETER num_ctx 16384

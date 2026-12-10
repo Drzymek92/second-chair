@@ -60,7 +60,7 @@ recruiter-copilot = "recruiter_copilot.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-recruiter_copilot = ["static/*.html", "static/*.css", "static/*.js", "static/i18n/*.json"]  # D14: shared css/js; #2062 catalogues
+recruiter_copilot = ["static/*.html", "static/*.css", "static/*.js", "static/i18n/*.json", "pl_terms.json"]  # D14: shared css/js; #2062 catalogues; G30 PL term list
 
 [tool.ruff]
 line-length = 100

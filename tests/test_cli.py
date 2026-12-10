@@ -133,11 +133,26 @@ def test_analyse_report_discloses_egress_under_api_profile(tmp_path: Path, monke
     assert rc == 0
     text = list(folder.glob("report_*.md"))[0].read_text(encoding="utf-8")
     assert "**api**" in text
-    assert "yes — the transcript and candidate documents were sent to" in text
-    # the api-profile banner is also printed to the console (SI1)
-    assert "api profile" in out.getvalue()
+    # W3b: PROFILE=api = cloud mode; without the per-run tick the candidate documents stay here
+    assert "analysis → openai-compatible (gpt-4o-mini): the transcript;" in text
+    assert (
+        "stt_posthoc → openai-compatible-transcription (whisper-1): the recording's audio" in text
+    )
+    assert "Candidate documents: NOT sent" in text and "Run mode: cloud" in text
+    # the cloud lines are also printed to the console (SI1)
+    assert "!! analysis runs in the cloud" in out.getvalue()
+    assert "the candidate documents stay on this machine" in out.getvalue()
+    assert "!! stt_posthoc runs in the cloud" in out.getvalue()
     # the key must never appear in the report
     assert "sk-live" not in text
+    # with the per-run tick the documents go, and the report says so
+    for old in folder.glob("report_*"):
+        old.unlink()
+    out = io.StringIO()
+    assert main(["analyse", str(folder), "--audio", "x.wav", "--send-candidate-docs"], out=out) == 0
+    text = list(folder.glob("report_*.md"))[0].read_text(encoding="utf-8")
+    assert "analysis → openai-compatible (gpt-4o-mini): the transcript and the candidate" in text
+    assert "Candidate documents: SENT" in text and "sk-live" not in text
 
 
 def test_analyse_without_audio_uses_the_saved_transcript(tmp_path: Path, monkeypatch) -> None:

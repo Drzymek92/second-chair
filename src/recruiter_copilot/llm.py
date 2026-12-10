@@ -26,15 +26,23 @@ opt-in ``OLLAMA_REASONING_EFFORT=none`` turns thinking off; unset, nothing extra
 from __future__ import annotations
 
 import copy
-import dataclasses
 import json
 import logging
+import math
+import re
 import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .config import DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_CHAT_MODEL, Settings
+from .config import (
+    DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_OPENAI_CHAT_MODEL,
+    Settings,
+    effective_mode,
+    route_problem,
+    settings_for,
+)
 from .models import Profile
 
 logger = logging.getLogger("recruiter_copilot.llm")
@@ -48,10 +56,62 @@ TRUNCATION_CHARS_PER_TOKEN = 7.0
 # of ``ChatReply.context_window`` was cut — or left no room for the answer. The measured real-call
 # peak (2714 of 4096) is far below the line.
 TRUNCATION_CONTEXT_MARGIN_TOKENS = 128
+# #2381 preflight: prompt chars → tokens BEFORE a call. Real analysis prompts measured ~3.4
+# chars/token (#2006); 3.0 over-counts on purpose, so an estimate errs toward refusing.
+PREFLIGHT_CHARS_PER_TOKEN = 3.0
+# A model with NO num_ctx baked in loads at Ollama's server default (4096 measured for qwen3:14b,
+# #2014); the OpenAI endpoint cannot raise it per request.
+OLLAMA_UNBAKED_CONTEXT_TOKENS = 4096
 
 
 class ChatError(RuntimeError):
     """The provider was unreachable or refused the request."""
+
+
+def estimate_prompt_tokens(chars: int) -> int:
+    """#2381: a conservative token count for ``chars`` characters of prompt (rounded up)."""
+    return math.ceil(max(0, chars) / PREFLIGHT_CHARS_PER_TOKEN)
+
+
+def fits_window(prompt_tokens: int, window: int) -> bool:
+    """Does a prompt of ``prompt_tokens`` fit ``window``? The line is the post-call context
+    signal's (``TRUNCATION_CONTEXT_MARGIN_TOKENS`` below the window), so a prompt the preflight
+    passes would not be flagged as cut afterwards for its size. ``window`` 0 = no check."""
+    return window <= 0 or prompt_tokens < window - TRUNCATION_CONTEXT_MARGIN_TOKENS
+
+
+# #2381: written into the bundle by `analyse` when it refuses (PromptTooLong.as_record + "at");
+# the workspace job page shows it on the interview row; a later successful analyse removes it.
+ANALYSIS_REFUSED_FILE = "analysis_refused.json"
+
+
+class PromptTooLong(ChatError):
+    """#2381: refused BEFORE any model call — a prompt cannot fit the loaded context window.
+
+    Carries no prompt or transcript text: ids, sizes and the model only (safe to persist)."""
+
+    def __init__(self, model: str, window: int, oversized: dict[str, int]) -> None:
+        self.model = model
+        self.window = window
+        self.oversized = dict(oversized)  # question id → estimated prompt tokens
+        need = max(self.oversized.values(), default=0)
+        ids = ", ".join(self.oversized)
+        super().__init__(
+            f"analysis refused before any model call: {len(self.oversized)} prompt(s) ({ids}) "
+            f"need up to ~{need} tokens but {model} loads a {window}-token context window, so "
+            "Ollama would cut them silently. Use a model with a larger window baked in (the "
+            "default qwen3-16k:14b has 16384; build one with a Modelfile `PARAMETER num_ctx`) "
+            "and set OLLAMA_CONTEXT_TOKENS to it."
+        )
+
+    def as_record(self) -> dict[str, object]:
+        """What the workspace UI shows on the interview row (no candidate content)."""
+        return {
+            "model": self.model,
+            "window": self.window,
+            "need": max(self.oversized.values(), default=0),
+            "questions": list(self.oversized),
+        }
 
 
 @dataclass
@@ -231,6 +291,90 @@ def _with_tag(model: str) -> str:
     return model if ":" in model else f"{model}:latest"
 
 
+_NUM_CTX = re.compile(r"^\s*num_ctx\s+(\d+)\s*$", re.MULTILINE)
+
+
+def baked_context_tokens(settings: Settings, timeout: float = 5.0) -> tuple[bool, int | None]:
+    """``(answered, num_ctx)`` for ``OLLAMA_MODEL`` from Ollama's ``/api/show`` — the window the
+    model LOADS with when one is baked in (#2381). ``num_ctx`` None = nothing baked in (or Ollama
+    did not answer: ``answered`` False). One bounded POST; loads no model; never raises."""
+    root = settings.ollama_base_url.rstrip("/").removesuffix("/v1")
+    try:
+        info = _ollama_json(
+            f"{root}/api/show", {"model": _with_tag(settings.ollama_model)}, timeout=timeout
+        )
+    except (OSError, ValueError):
+        return False, None
+    m = _NUM_CTX.search(str(info.get("parameters") or ""))
+    return True, (int(m.group(1)) if m else None)
+
+
+def ollama_models(
+    settings: Settings, timeout: float = 2.0, max_models: int = 40
+) -> list[dict[str, object]] | None:
+    """#2370: the local Ollama's models for the picker — ``/api/tags`` (name, size) and one
+    ``/api/show`` each (the baked ``num_ctx``). ``window`` = the baked num_ctx, else Ollama's
+    default ``OLLAMA_UNBAKED_CONTEXT_TOKENS`` (the OpenAI endpoint ignores options.num_ctx);
+    ``window_source`` says which. None = Ollama did not answer. Bounded; loads no model;
+    never raises; never a cloud call."""
+    root = settings.ollama_base_url.rstrip("/").removesuffix("/v1")
+    try:
+        tags = _ollama_json(f"{root}/api/tags", timeout=timeout)
+    except (OSError, ValueError):
+        return None
+    out: list[dict[str, object]] = []
+    for m in (tags.get("models") or [])[:max_models]:
+        if not isinstance(m, dict) or not (m.get("name") or m.get("model")):
+            continue
+        name = str(m.get("name") or m.get("model"))
+        size = m.get("size")
+        row: dict[str, object] = {
+            "name": name,
+            "size_mib": int(size) // 2**20 if isinstance(size, int) and size > 0 else None,
+            "window": None,
+            "window_source": "unknown",
+        }
+        try:
+            info = _ollama_json(f"{root}/api/show", {"model": _with_tag(name)}, timeout=timeout)
+        except (OSError, ValueError):
+            out.append(row)
+            continue
+        found = _NUM_CTX.search(str(info.get("parameters") or ""))
+        if found:
+            row["window"], row["window_source"] = int(found.group(1)), "baked"
+        else:
+            row["window"], row["window_source"] = OLLAMA_UNBAKED_CONTEXT_TOKENS, "ollama_default"
+        out.append(row)
+    return out
+
+
+def analysis_context_window(settings: Settings) -> tuple[int, str]:
+    """#2381: the window an analysis prompt must fit, and where that number came from.
+
+    Never larger than what the model really loads: a baked ``num_ctx`` caps
+    ``OLLAMA_CONTEXT_TOKENS``; a model with none baked loads at Ollama's default
+    (``OLLAMA_UNBAKED_CONTEXT_TOKENS``), so the setting is capped by that. ``(0, …)`` = no check
+    (api profile — hosted APIs error on overflow — or ``OLLAMA_CONTEXT_TOKENS=0``). When Ollama
+    does not answer, the setting is used as is (the call itself will then fail)."""
+    if settings.profile is Profile.API:
+        return 0, "api profile (the provider refuses an over-long prompt itself)"
+    setting = settings.ollama_context_tokens
+    if setting <= 0:
+        return 0, "OLLAMA_CONTEXT_TOKENS=0 (check off)"
+    answered, baked = baked_context_tokens(settings)
+    if not answered:
+        return setting, f"OLLAMA_CONTEXT_TOKENS={setting} (Ollama did not answer /api/show)"
+    if baked is None:
+        window = min(setting, OLLAMA_UNBAKED_CONTEXT_TOKENS)
+        return window, (
+            f"{settings.ollama_model} has no num_ctx baked in, so Ollama loads it at its default "
+            f"{OLLAMA_UNBAKED_CONTEXT_TOKENS} (OLLAMA_CONTEXT_TOKENS={setting})"
+        )
+    if baked < setting:
+        return baked, f"baked num_ctx {baked} (OLLAMA_CONTEXT_TOKENS={setting} is larger)"
+    return setting, f"baked num_ctx {baked}, OLLAMA_CONTEXT_TOKENS={setting}"
+
+
 class OllamaProvider(_OpenAICompatibleProvider):
     """Local Ollama (``PROFILE=local``). Nothing leaves the machine (SI1)."""
 
@@ -377,24 +521,34 @@ def build_chat_provider(settings: Settings) -> ChatProvider:
     return OllamaProvider(settings)
 
 
+def build_feature_chat(
+    settings: Settings, feature: str, backend: str | None = None
+) -> ChatProvider:
+    """W3b: the chat provider for ``feature``'s route (``config.route_for``) — the D12 builder on
+    ``config.settings_for``'s copy. ``backend`` forces one (prep's per-run "Draft with").
+    A cloud route without a usable key → ``ChatError`` (nothing is sent; never a fallback)."""
+    problem = route_problem(settings, feature, backend)
+    if problem:
+        raise ChatError(problem)
+    return build_chat_provider(settings_for(settings, feature, backend))
+
+
 def build_prep_chat_provider(settings: Settings, use_api: bool) -> ChatProvider:
-    """D29 drafting's provider (D12 amendment 11-26): ``use_api`` picks the api provider (with
-    ``PREP_CHAT_MODEL`` when set) or the local one, whatever ``PROFILE`` says. It goes through
-    ``build_chat_provider`` on a copy of the settings, so the providers, their env-only keys and
-    their checks are the D12 ones; live STT, the matcher and analysis never call this.
-    ``use_api`` without a key → ``ChatError`` (nothing is sent)."""
+    """D29 drafting's provider (D12 amendment 11-26): ``use_api`` = this run drafts on the prep
+    row's cloud route (``PREP_CHAT_MODEL`` / the row's model), else on its local one. Local-only
+    mode never drafts in the cloud; ``use_api`` without a key → ``ChatError`` (nothing is
+    sent). Live STT, the matcher and analysis never call this."""
     if use_api and not settings.api_key_present():
         raise ChatError(
-            "drafting with the API needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment"
+            "drafting with the API needs an API key (OPENAI_API_KEY / ANTHROPIC_API_KEY, or one "
+            "on the Settings page)"
         )
-    changes: dict[str, object] = {"profile": Profile.API if use_api else Profile.LOCAL}
-    if use_api and settings.prep_chat_model:
-        field_name = "anthropic_model" if settings.anthropic_api_key else "openai_chat_model"
-        changes[field_name] = settings.prep_chat_model
-    if changes["profile"] is settings.profile and len(changes) == 1:
-        chat = build_chat_provider(settings)
-    else:
-        chat = build_chat_provider(dataclasses.replace(settings, **changes))  # type: ignore[arg-type]
+    if use_api and effective_mode(settings) == "local":
+        raise ChatError(
+            "local-only mode: nothing leaves this machine — choose mix or cloud on the Settings "
+            "page to draft with a cloud model"
+        )
+    chat = build_feature_chat(settings, "prep", "cloud" if use_api else "local")
     # #2047 (opt-in, PREP_THINKING=off): local drafts with qwen3's thinking off. Default: unchanged.
     if not use_api and not settings.prep_thinking and isinstance(chat, OllamaProvider):
         return chat.without_thinking()

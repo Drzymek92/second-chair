@@ -20,13 +20,17 @@ thin, still-pure assembly seam that turns an ``AnalysisResult`` + ``Settings`` +
 from __future__ import annotations
 
 import html
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .models import (
+    DEFAULT_QUESTION_KIND,
+    QUESTION_KINDS,
     Profile,
     ProviderDisclosure,
+    QuestionState,
     Report,
     Session,
 )
@@ -45,23 +49,55 @@ CEFR_NOT_ESTIMATED = "CEFR: not estimated (deferred — see D17)"
 # ── assembly (pure; the only place Settings is read) ─────────────────────────────────────────
 
 
-def disclosure_from_settings(settings: Settings) -> ProviderDisclosure:
-    """SI1: capture exactly what processed the data, so the report can state the egress honestly."""
-    if settings.profile is Profile.API:
-        chat_model = (
-            settings.anthropic_model if settings.anthropic_api_key else settings.openai_chat_model
-        )
-        stt_model = settings.openai_stt_model
+@dataclass
+class RoutedDisclosure(ProviderDisclosure):
+    """SI1 + W3b: the D15 ``ProviderDisclosure`` plus what this run's routes were. ``routes``:
+    one record per feature (``config.Route.as_record`` + ``used`` = this run used it); ``mode``
+    the run mode; ``candidate_docs`` = ``sent`` | ``not_sent`` (a cloud analysis without the
+    per-run tick) | ``local`` (read on this machine) | ``""`` (unknown / not analysed)."""
+
+    mode: str = ""
+    routes: list[dict[str, object]] = field(default_factory=list)
+    candidate_docs: str = ""
+
+
+def disclosure_from_settings(
+    settings: Settings,
+    *,
+    stt_feature: str = "stt_live",
+    candidate_docs_sent: bool | None = None,
+) -> RoutedDisclosure:
+    """SI1: capture exactly what processed the data, so the report can state the egress honestly.
+    W3b: per feature — the analysis and ``stt_feature`` routes fill the old fields; ``routes``
+    records every feature (backend, provider, model) and which this run used."""
+    from .config import FEATURE_NAMES, effective_mode, feature_in_use, route_for  # noqa: PLC0415
+
+    used = {"analysis", stt_feature}
+    if feature_in_use(settings, "matcher_llm"):
+        used.add("matcher_llm")
+    records = []
+    for name in FEATURE_NAMES:
+        r = route_for(settings, name)
+        records.append({**r.as_record(), "used": name in used})
+    chat = route_for(settings, "analysis")
+    stt = route_for(settings, stt_feature)
+    left = any(rec["backend"] == "cloud" and rec["used"] for rec in records)
+    if chat.backend == "local":
+        docs = "local"
+    elif candidate_docs_sent is None:
+        docs = ""
     else:
-        chat_model = settings.ollama_model
-        stt_model = settings.stt_model
-    return ProviderDisclosure(
-        profile=settings.profile,
-        stt_provider=settings.stt_provider_name(),
-        chat_provider=settings.chat_provider_name(),
-        stt_model=stt_model,
-        chat_model=chat_model,
-        data_left_machine=settings.data_leaves_machine(),
+        docs = "sent" if candidate_docs_sent else "not_sent"
+    return RoutedDisclosure(
+        profile=Profile.API if left else Profile.LOCAL,
+        stt_provider=settings.stt_provider_name(stt_feature),
+        chat_provider=chat.provider,
+        stt_model=stt.model,
+        chat_model=chat.model,
+        data_left_machine=left,
+        mode=effective_mode(settings),
+        routes=records,
+        candidate_docs=docs,
     )
 
 
@@ -71,22 +107,95 @@ def build_report(
     settings: Settings,
     *,
     generated_at: str | None = None,
+    stt_feature: str = "stt_live",
+    candidate_docs_sent: bool | None = None,
 ) -> Report:
     """Assemble a ``Report`` from an ``AnalysisResult`` (disclosure from settings, consent from the
-    session). Pure: no file I/O. ``generated_at`` defaults to now (UTC, ISO-8601 to the second)."""
+    session). Pure: no file I/O. ``generated_at`` defaults to now (UTC, ISO-8601 to the second).
+    ``stt_feature`` = the STT row that made the transcript; ``candidate_docs_sent`` = the per-run
+    tick of a cloud analysis (W3b)."""
     when = generated_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
     withheld: dict[str, int] = {}
     for m in result.filtered_meta_lines:  # #2007: count + rule only, never the line text
         withheld[m.rule] = withheld.get(m.rule, 0) + 1
+    fit = result.fit
+    warning = coverage_warning(session)
+    if warning:  # #2381: shown next to the score; the deterministic fit has no other summary
+        fit = replace(fit, summary=f"{warning} {fit.summary}".strip())
     return Report(
         session_id=session.id,
         generated_at=when,
-        disclosure=disclosure_from_settings(settings),
+        disclosure=disclosure_from_settings(
+            settings, stt_feature=stt_feature, candidate_docs_sent=candidate_docs_sent
+        ),
         consent=session.consent,
         analyses=result.analyses,
-        fit=result.fit,
+        fit=fit,
         language=result.language,
         withheld_meta_lines=withheld,
+        question_kinds={q.id: q.kind_or_default() for q in session.questions},  # #2373
+    )
+
+
+#: #2373: a group heading per question type (the report stays English, like the rest of it).
+KIND_HEADINGS = {
+    "experience": "Experience questions",
+    "technical": "Technical questions",
+    "knowledge": "Knowledge questions",
+    "behavioural": "Behavioural questions",
+}
+
+
+def findings_by_kind(report: Report) -> list[tuple[str, list]] | None:
+    """#2373: the per-question findings grouped by question type, in ``QUESTION_KINDS`` order
+    (empty groups left out; the findings keep their order inside a group). ``None`` = render
+    them ungrouped, as before: an older report without ``question_kinds``, or one whose
+    questions are all of ONE type (e.g. every interview prepared before #2373 — its report stays
+    byte-identical)."""
+    if not report.question_kinds:
+        return None
+    by: dict[str, list] = {k: [] for k in QUESTION_KINDS}
+    for qa in report.analyses:
+        kind = report.question_kinds.get(qa.question_id, DEFAULT_QUESTION_KIND)
+        by[kind if kind in by else DEFAULT_QUESTION_KIND].append(qa)
+    groups = [(k, qas) for k, qas in by.items() if qas]
+    return groups if len(groups) > 1 else None
+
+
+def _group_heading(kind: str, n: int) -> str:
+    return f"{KIND_HEADINGS[kind]} ({n})"
+
+
+COVERAGE_INCOMPLETE = "⚠ Coverage incomplete"
+
+
+def planned_question_ids(session: Session) -> list[str]:
+    """The questions the interview planned to ask: the plan's sections when it names any, else
+    the whole bank (in bank order)."""
+    bank = [q.id for q in session.questions]
+    sections = session.plan.sections if session.plan else []
+    planned = {qid for s in sections for qid in s.question_ids}
+    return [qid for qid in bank if qid in planned] if planned else bank
+
+
+def coverage_gaps(session: Session) -> list[str]:
+    """#2381: planned questions never marked asked/answered (still pending, or skipped)."""
+    states = {q.id: q.state for q in session.questions}
+    open_states = (QuestionState.PENDING, QuestionState.SKIPPED)
+    return [qid for qid in planned_question_ids(session) if states.get(qid) in open_states]
+
+
+def coverage_warning(session: Session) -> str:
+    """#2381 (field test 12-01: fit 0.32 driven by unasked/unmarked questions): the line shown
+    next to the fit score when planned questions were not asked or not marked. ``""`` = none."""
+    gaps = coverage_gaps(session)
+    if not gaps:
+        return ""
+    planned = len(planned_question_ids(session))
+    return (
+        f"{COVERAGE_INCOMPLETE}: {len(gaps)} of {planned} planned questions were not asked or "
+        f"not marked asked ({', '.join(gaps)}). The score counts only the requirements that "
+        "marked, evidenced answers probed — read it as partial, not as a verdict."
     )
 
 
@@ -110,13 +219,51 @@ def _span(ev) -> str:
     return f"[{ev.t_start:.2f}–{ev.t_end:.2f}s]"
 
 
+_SENT_BY_FEATURE = {
+    "analysis": "the transcript",
+    "matcher_llm": "transcript lines",
+    "stt_live": "the live call audio",
+    "stt_posthoc": "the recording's audio",
+    "prep": "job documents",
+}
+_DOCS_LINE = {
+    "local": "read on this machine (the analysis ran locally)",
+    "sent": "SENT to the cloud analysis provider — the recruiter ticked it for this run",
+    "not_sent": "NOT sent — the cloud analysis read the transcript only (no per-run tick)",
+}
+
+
 def _egress_line(d: ProviderDisclosure) -> str:
-    if d.data_left_machine:
+    if not d.data_left_machine:
+        return "no — all processing stayed on this machine"
+    cloud = [r for r in getattr(d, "routes", []) if r["used"] and r["backend"] == "cloud"]
+    if not cloud:  # a disclosure without routes (pre-W3b shape)
         return (
             f"yes — the transcript and candidate documents were sent to "
             f"{d.chat_provider} (chat) / {d.stt_provider} (transcription)"
         )
-    return "no — all processing stayed on this machine"
+    parts = []
+    for r in cloud:
+        what = _SENT_BY_FEATURE.get(str(r["feature"]), "data")
+        if r["feature"] == "analysis" and getattr(d, "candidate_docs", "") == "sent":
+            what += " and the candidate documents"
+        parts.append(f"{r['feature']} → {r['provider']} ({r['model']}): {what}")
+    return "yes — " + "; ".join(parts)
+
+
+def _route_lines(d: ProviderDisclosure) -> list[str]:
+    """W3b: one plain line per feature route (+ the mode and the candidate-documents line)."""
+    routes = getattr(d, "routes", [])
+    if not routes:
+        return []
+    out = [f"Run mode: {getattr(d, 'mode', '') or '—'}"]
+    for r in routes:
+        unused = "" if r["used"] else " (not used in this run)"
+        out.append(f"Route {r['feature']}: {r['backend']} — {r['provider']} ({r['model']}){unused}")
+    docs = _DOCS_LINE.get(getattr(d, "candidate_docs", ""))
+    if docs:
+        out.append(f"Candidate documents: {docs}")
+    return out
 
 
 def _withheld_line(withheld: dict[str, int]) -> str:
@@ -129,6 +276,37 @@ def _withheld_line(withheld: dict[str, int]) -> str:
     noun = "line" if total == 1 else "lines"
     label = "rule" if len(withheld) == 1 else "rules"
     return f"{total} {noun} withheld as meta/tool talk ({label}: {rules}) — not analysed."
+
+
+def _derived_line(qa) -> str:
+    """#2066 (opt-in derivation): the per-question label for an answer read from a DERIVED span.
+    ``""`` for a saved or matched answer — nothing is shown, so the off report is unchanged."""
+    if not qa.derived:
+        return ""
+    span = ""
+    if len(qa.derived_span) == 2:
+        span = f" [{qa.derived_span[0]:.2f}–{qa.derived_span[1]:.2f}s]"
+    return (
+        f"Answer span derived from the asked-mark, not saved live{span} — lower confidence "
+        "than a saved answer"
+    )
+
+
+def _derived_summary(report: Report) -> str:
+    """#2066: one line under the findings when any answer came from a derived span."""
+    n = sum(1 for qa in report.analyses if qa.derived)
+    if not n:
+        return ""
+    noun = "answer span was" if n == 1 else "answer spans were"
+    return (
+        f"{n} {noun} derived from asked-marks, not saved live (DERIVE_UNSAVED_SPANS) — each "
+        "runs from its question's asked-mark to the line before the next asked-mark (or to the "
+        "end of the transcript)."
+    )
+
+
+def _confidence_label(qa) -> str:
+    return f"confidence {qa.confidence:.2f}" + (", derived span" if qa.derived else "")
 
 
 def _truncation_line(signals: list[str]) -> str:
@@ -167,6 +345,7 @@ def render_markdown(report: Report) -> str:
         f"- Data left this machine: **{_egress_line(d)}**",
         f"- Transcription: {d.stt_provider}" + (f" ({d.stt_model})" if d.stt_model else ""),
         f"- Analysis model: {d.chat_provider}" + (f" ({d.chat_model})" if d.chat_model else ""),
+        *[f"- {line}" for line in _route_lines(d)],
         "",
         "## Consent (SI3)",
         "",
@@ -183,8 +362,17 @@ def render_markdown(report: Report) -> str:
     lines += ["", "## Fit assessment", ""]
     lines += _fit_md(report)
     lines += ["", "## Per-question findings", ""]
-    for qa in report.analyses:
-        lines += _question_md(qa)
+    groups = findings_by_kind(report)
+    if groups is None:
+        for qa in report.analyses:
+            lines += _question_md(qa)
+    else:  # #2373: one "### <Type> questions (n)" group per type, the findings one level down
+        for kind, qas in groups:
+            lines += [f"### {_group_heading(kind, len(qas))}", ""]
+            for qa in qas:
+                lines += _question_md(qa, level=4)
+    if derived := _derived_summary(report):
+        lines += ["", f"_{derived}_"]
     if withheld := _withheld_line(report.withheld_meta_lines):
         lines += ["", f"_{withheld}_"]
     if report.language is not None:
@@ -207,13 +395,16 @@ def _fit_md(report: Report) -> list[str]:
     return out
 
 
-def _question_md(qa) -> list[str]:
+def _question_md(qa, level: int = 3) -> list[str]:
+    hashes = "#" * level
     if qa.not_evidenced:
-        head = f"### {qa.question_id} — NOT EVIDENCED"
+        head = f"{hashes} {qa.question_id} — NOT EVIDENCED"
     else:
         score = "n/a" if qa.score is None else f"{qa.score}/5"
-        head = f"### {qa.question_id} — score {score} (confidence {qa.confidence:.2f})"
+        head = f"{hashes} {qa.question_id} — score {score} ({_confidence_label(qa)})"
     out = [head, ""]
+    if derived := _derived_line(qa):
+        out += [f"_{derived}._", ""]
     if truncated := _truncation_line(qa.truncation):
         out += [f"**{truncated}**", ""]
     if qa.interviewer_edit:
@@ -313,6 +504,7 @@ def render_html(report: Report) -> str:
         f"<li>Analysis model: {_esc(d.chat_provider)}"
         + (f" ({_esc(d.chat_model)})" if d.chat_model else "")
         + "</li>",
+        *[f"<li>{_esc(line)}</li>" for line in _route_lines(d)],
         "</ul>",
         "<h2>Consent (SI3)</h2>",
         "<ul>",
@@ -329,8 +521,17 @@ def render_html(report: Report) -> str:
         )
     body += ["<h2>Fit assessment</h2>", *_fit_html(report)]
     body.append("<h2>Per-question findings</h2>")
-    for qa in report.analyses:
-        body += _question_html(qa)
+    groups = findings_by_kind(report)
+    if groups is None:
+        for qa in report.analyses:
+            body += _question_html(qa)
+    else:  # #2373: grouped by question type, the findings one heading level down
+        for kind, qas in groups:
+            body.append(f"<h3>{_esc(_group_heading(kind, len(qas)))}</h3>")
+            for qa in qas:
+                body += _question_html(qa, level=4)
+    if derived := _derived_summary(report):
+        body.append(f'<p class="meta">{_esc(derived)}</p>')
     if withheld := _withheld_line(report.withheld_meta_lines):
         body.append(f'<p class="meta">{_esc(withheld)}</p>')
     if report.language is not None:
@@ -354,7 +555,8 @@ def _fit_html(report: Report) -> list[str]:
     score = "not computed" if fit.weighted_score is None else f"{fit.weighted_score:.2f} / 1.00"
     out = [f"<p>Weighted requirement score: <strong>{_esc(score)}</strong></p>"]
     if fit.summary:
-        out.append(f"<p>{_esc(fit.summary)}</p>")
+        warn = ' class="warn"' if fit.summary.startswith(COVERAGE_INCOMPLETE) else ""
+        out.append(f"<p{warn}>{_esc(fit.summary)}</p>")
     if fit.coverage:
         out.append("<table><thead><tr><th>Requirement</th><th>Coverage</th></tr></thead><tbody>")
         out += [
@@ -365,16 +567,20 @@ def _fit_html(report: Report) -> list[str]:
     return out
 
 
-def _question_html(qa) -> list[str]:
+def _question_html(qa, level: int = 3) -> list[str]:
+    h = f"h{level}"
     if qa.not_evidenced:
-        head = f"<h3>{_esc(qa.question_id)} — NOT EVIDENCED</h3>"
+        head = f"<{h}>{_esc(qa.question_id)} — NOT EVIDENCED</{h}>"
     else:
         score = "n/a" if qa.score is None else f"{qa.score}/5"
         head = (
-            f"<h3>{_esc(qa.question_id)} — score {_esc(score)} "
-            f"(confidence {qa.confidence:.2f})</h3>"
+            f"<{h}>{_esc(qa.question_id)} — score {_esc(score)} "
+            f"({_esc(_confidence_label(qa))})</{h}>"
         )
     out = ["<section>", head]
+    if derived := _derived_line(qa):
+        # existing classes only: the off report's stylesheet stays byte-identical (#2066)
+        out.append(f'<p class="notev">{_esc(derived)}.</p>')
     if truncated := _truncation_line(qa.truncation):
         out.append(f'<p class="truncated"><strong>{_esc(truncated)}</strong></p>')
     if qa.interviewer_edit:

@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "about": "Polish interview wording (W4b #2374): calques and loanwords -> the usual Polish term. Edit freely: 'avoid' is what the prompt shows the model, 'pattern' a case-insensitive regex matched at a word start in the Polish wordings (a hit becomes a draft warning; code never rewrites text), 'use' the term to write instead, 'source' where the entry came from (F3 = field test 2026-12-01).",
+  "terms": [
+    {
+      "avoid": "ticket, tickety, ticketowy",
+      "pattern": "ticke[tc]\\w*",
+      "use": "zgłoszenie (system zgłoszeń)",
+      "source": "F3"
+    },
+    {
+      "avoid": "bilet, system biletów (for a ticketing system)",
+      "pattern": "bile[tc]\\w*",
+      "use": "zgłoszenie (system zgłoszeń)",
+      "source": "F3"
+    },
+    {
+      "avoid": "feedback",
+      "pattern": "feedback\\w*",
+      "use": "informacja zwrotna",
+      "source": "W4b"
+    },
+    {
+      "avoid": "stakeholder, stakeholderzy",
+      "pattern": "stakeholder\\w*",
+      "use": "interesariusz",
+      "source": "W4b"
+    },
+    {
+      "avoid": "task, taski",
+      "pattern": "task\\w*",
+      "use": "zadanie",
+      "source": "W4b"
+    },
+    {
+      "avoid": "requirement, requirementy",
+      "pattern": "requirement\\w*",
+      "use": "wymaganie",
+      "source": "W4b"
+    },
+    {
+      "avoid": "deploy, deployment, deployować",
+      "pattern": "deploy\\w*",
+      "use": "wdrożenie (wdrażać)",
+      "source": "W4b"
+    },
+    {
+      "avoid": "zaadresować (problem)",
+      "pattern": "zaadresow\\w*",
+      "use": "rozwiązać problem / zająć się problemem",
+      "source": "W4b"
+    },
+    {
+      "avoid": "dedykowany (zespół, narzędzie)",
+      "pattern": "dedykowan\\w*",
+      "use": "przeznaczony do / osobny",
+      "source": "W4b"
+    }
+  ]
+}

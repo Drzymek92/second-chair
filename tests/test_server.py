@@ -270,16 +270,20 @@ def test_build_answer_span_snapshot_is_independent(demo_transcript):
     assert all(ln.t_start <= 8.99 for ln in span.lines)
 
 
-def test_save_answer_appends_multiple_spans_follow_ups(demo_session, demo_transcript):
+def test_save_answer_follow_up_save_extends_the_one_span(demo_session, demo_transcript):
+    # CHANGED ON PURPOSE (#2378, D25 amendment 12-08): this test used to pin F4 "a re-ask moves
+    # the mark forward; the follow-up save appends a second span". The approved rule is that a
+    # re-ask EXTENDS the open window and never creates a second span: the window starts at the
+    # interviewer line matched to q1 (0.0, within 120 s of the later mark), so the follow-up save
+    # re-pins that ONE span, widened to the new bound.
     demo_session.question("q1").asked_at = 0.0
     save_answer(demo_session, "q1", demo_transcript, saved_at="a", up_to=19.9)
-    # a re-ask moves the mark forward; the follow-up save appends a second span, not replaces
     demo_session.question("q1").asked_at = 41.2
     save_answer(demo_session, "q1", demo_transcript, saved_at="b", up_to=51.77)
     spans = demo_session.question("q1").answers
-    assert len(spans) == 2
-    assert spans[0].saved_at == "a" and spans[1].saved_at == "b"
-    assert spans[0].t_start == 0.0 and spans[1].t_start == 41.2
+    assert len(spans) == 1
+    assert spans[0].saved_at == "b" and spans[0].t_start == 0.0 and spans[0].t_end == 51.77
+    assert spans[0].anchor_at == 0.0
 
 
 def test_save_answer_and_set_notes_unknown_id_raise(demo_session, demo_transcript):
@@ -336,14 +340,17 @@ def test_answers_and_notes_persist_across_reload(tmp_path, demo_transcript, sett
 
     cockpit = Cockpit(session, settings, transcript=list(demo_transcript), session_dir=folder)
     cockpit.transition("q1", "asked", at=0.0)
-    cockpit.save_answer("q1")  # up_to defaults to the last transcript line
-    cockpit.save_answer("q1")  # a second span (follow-up) against the same mark
+    cockpit.save_answer("q1")  # auto-closed at q2's matched line (#2378)
+    cockpit.save_answer("q1")  # a second save of the same window re-pins it
     cockpit.set_notes("q1", "persisted note")
 
     # reload a fresh Session from disk — the writes must be there (round-trip through store.py)
     reloaded = load_session(folder)
     q1 = reloaded.question("q1")
-    assert len(q1.answers) == 2
+    # CHANGED ON PURPOSE (#2378, D25 amendment 12-08): was 2 (F4 follow-up saves stacked). One
+    # window = one span now: the second save extends/re-pins it, never adds a second span.
+    assert len(q1.answers) == 1
+    assert q1.answers[0].anchor_at == 0.0 and q1.asked_marks == [0.0]  # anchor round-trips
     assert q1.notes == "persisted note"
     assert q1.answers[0].text  # the span kept its transcript snapshot
 
@@ -548,7 +555,12 @@ def test_live_up_to_auto_closes_or_runs_to_now(demo_session, demo_transcript):
     from recruiter_copilot.server import live_up_to
 
     demo_session.question("q1").asked_at = 0.0
-    assert live_up_to(demo_session, "q1", demo_transcript) is None  # nothing later → to now
+    # nothing later → to now (only q1's line and its answer are in the transcript yet)
+    assert live_up_to(demo_session, "q1", demo_transcript[:2]) is None
+    # CHANGED ON PURPOSE (#2378, D25 amendment 12-08): the window now ends before the next
+    # interviewer line MATCHED to another question, even before that question is marked (here
+    # q2's line at 21.3); it used to run to now until q2's asked-mark.
+    assert live_up_to(demo_session, "q1", demo_transcript) == demo_transcript[1].t_start
     # q2 confirmed at its own line (confirm_proposal stamps the matched line's t_start)
     q2_line = demo_transcript[2]
     demo_session.question("q2").asked_at = q2_line.t_start
@@ -570,10 +582,16 @@ def test_cockpit_save_answer_auto_closes_and_explicit_up_to_wins(
     assert len(auto.lines) == 2
     explicit = cockpit.save_answer("q1", up_to=demo_transcript[0].t_start)  # picked the q line
     assert len(explicit.lines) == 1
-    assert len(demo_session.question("q1").answers) == 2  # spans stack (F4), never replace
-    # the last question asked has no later mark → literal asked-mark → now (D16, unchanged)
+    # CHANGED ON PURPOSE (#2378): was 2 ("spans stack (F4)"). One window = one span: the
+    # explicit pick re-pins q1's span (the interviewer's last word wins), no second span.
+    assert demo_session.question("q1").answers == [explicit]
+    # the last question asked runs to now — unless an interviewer line matched to ANOTHER
+    # question follows (#2378): here q3's line (41.2) closes q2 although q3 is not marked
+    to_q3 = cockpit.save_answer("q2")
+    assert to_q3.t_end == demo_transcript[3].t_end
+    cockpit.transcript[:] = demo_transcript[:4]
     to_now = cockpit.save_answer("q2")
-    assert to_now.t_end == demo_transcript[-1].t_end
+    assert to_now.t_end == demo_transcript[3].t_end == cockpit.transcript[-1].t_end
 
 
 def test_save_answer_route_auto_bound_vs_explicit_up_to(demo_session, settings, demo_transcript):
@@ -590,4 +608,6 @@ def test_save_answer_route_auto_bound_vs_explicit_up_to(demo_session, settings, 
         assert r.json()["saved"]["t_end"] == demo_transcript[1].t_end
         r = client.post("/question/q1/answer", json={"up_to": demo_transcript[3].t_start})
         assert r.json()["saved"]["t_end"] == demo_transcript[3].t_end
-        assert r.json()["question"]["answers"] == 2
+        # CHANGED ON PURPOSE (#2378): was 2 (F4 stacking); one window = one span, re-pinned
+        assert r.json()["question"]["answers"] == 1
+        assert r.json()["saved"]["anchor_at"] == 0.0  # the chip: "from the question at 00:00"

@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 
+from .llm import PromptTooLong, estimate_prompt_tokens, fits_window
 from .matcher import propose_all
 from .models import (
     AnswerSpan,
@@ -45,8 +46,22 @@ from .models import (
     Speaker,
     TranscriptLine,
 )
+from .spans import (
+    DEFAULT_ANCHOR_LOOKBACK_SECONDS,
+    build_timeline,
+    derived_segments,
+    question_marks,
+    span_contains,
+    unsaved_asked,
+)
 
 logger = logging.getLogger("recruiter_copilot.analysis")
+
+# #2066 (opt-in DERIVE_UNSAVED_SPANS): a finding read from a DERIVED span (asked-mark → the line
+# before the next asked-mark; nobody confirmed where the answer ended) carries this multiple of the
+# model's confidence — always lower than the same finding on a saved span. Default for
+# ``Settings.derived_confidence_factor``; ``analyse`` takes it as an argument.
+DERIVED_CONFIDENCE_FACTOR = 0.6
 
 # ── grounding verifier (G2 / P2) ────────────────────────────────────────────────────────────
 
@@ -455,8 +470,9 @@ def _is_answer_line(line: TranscriptLine) -> bool:
 
 def _span_region(span: AnswerSpan, lines: list[TranscriptLine]) -> set[int]:
     """Transcript indices inside a saved span's time bounds — the server's own selection rule
-    (``build_answer_span``: a line belongs when its start lies in ``[t_start, t_end]``)."""
-    return {i for i, ln in enumerate(lines) if span.t_start <= ln.t_start <= span.t_end}
+    (``build_answer_span``: a line belongs when its start lies in ``[t_start, t_end]``). #2378: a
+    span a re-ask reopened has ``segments``; only its pieces count, not the gap between them."""
+    return {i for i, ln in enumerate(lines) if span_contains(span, ln.t_start)}
 
 
 def _saved_answer_lines(question: Question, lines: list[TranscriptLine]) -> list[TranscriptLine]:
@@ -485,12 +501,31 @@ def assign_answers(
     matcher_route: str = "lexical",
     min_confidence: float = 0.45,
     chat: object | None = None,
+    derive_unsaved: bool = False,
+    derived: dict[str, tuple[float, float]] | None = None,
+    anchor_lookback_s: float = DEFAULT_ANCHOR_LOOKBACK_SECONDS,
+    unmarked_min_confidence: float | None = None,
 ) -> dict[str, list[TranscriptLine]]:
     """Map each asked question to the candidate lines that answered it.
 
     1. A question with saved ``answers`` (the interviewer's live save clicks, D16) takes its span
        from those saves — the matcher is never consulted for it.
-    2. The remaining questions fall back to the matcher, simulated from PENDING regardless of their
+    1b. #2066, only with ``derive_unsaved`` (opt-in, default off): an asked question with an
+       asked-mark and NO saved span gets a DERIVED span — the window a save click after the
+       call would pin (``spans.derived_segments``, #2378: from the interviewer line matched to
+       the question within ``anchor_lookback_s`` before its asked-mark, else the mark, to the line
+       before the next matched line / asked-mark of another question, else the transcript end;
+       a re-ask after another question adds a piece). Saved spans always win: a saved question is
+       never derived and a line inside any saved span is never given to a derived one.
+       ``derived`` (when a dict is passed) receives ``qid → (t_start, t_end)`` (outer bounds) of
+       each derived span. Off, nothing changes.
+    1c. G45, only with ``derive_unsaved`` AND ``unmarked_min_confidence`` (the setting defaults
+       to 0.85, user 12-09; None = ``off`` restores the W7 rule): a never-marked, never-saved, not-skipped question whose matched interviewer line
+       scores at or above it gets a derived span too — the window that line would open had it
+       been clicked (``spans.build_timeline``). A weaker match still opens nothing.
+    2. The remaining questions fall back to the matcher (with ``derive_unsaved`` in a session that
+       has asked-marks: only questions that carry one, #2378 — a never-marked question gets no
+       span from a stray hit), simulated from PENDING regardless of their
        persisted state (after a live call they are all ``asked``, which the matcher's open-only
        filter would otherwise exclude). The matcher runs only over transcript lines outside every
        saved span, so a saved region can neither be re-proposed nor swallowed: the interviewer
@@ -507,16 +542,69 @@ def assign_answers(
             answers[q.id] = _saved_answer_lines(q, lines)
             saved_regions.extend(_span_region(span, lines) for span in q.answers)
 
-    unsaved = [replace(q, state=QuestionState.PENDING) for q in session.questions if not q.answers]
+    if derive_unsaved:
+        saved_owned = set().union(*saved_regions) if saved_regions else set()
+        any_mark = any(question_marks(q) for q in session.questions)
+        timeline = build_timeline(
+            session,
+            lines,
+            lookback_s=anchor_lookback_s,
+            min_confidence=min_confidence,
+            # G45 applies where marks exist; a transcript-only session keeps the matcher path
+            unmarked_min_confidence=unmarked_min_confidence if any_mark else None,
+        )
+        strong_unmarked = [
+            q for q in session.questions if q.id in timeline.unmarked and not q.answers
+        ]
+        for q in [*unsaved_asked(session), *strong_unmarked]:
+            pieces = derived_segments(session, q.id, lines, timeline=timeline)
+            if pieces is None:
+                continue
+            start, up_to = pieces[0][0], pieces[-1][1]
+            region = sorted(
+                i
+                for i, ln in enumerate(lines)
+                if any(s <= ln.t_start <= u for s, u in pieces) and i not in saved_owned
+            )
+            answers[q.id] = [lines[i] for i in region if _is_answer_line(lines[i])]
+            if region:
+                saved_regions.append(set(region))  # the matcher neither re-proposes nor swallows it
+            if derived is not None:
+                derived[q.id] = (
+                    (lines[region[0]].t_start, lines[region[-1]].t_end)
+                    if region
+                    else (start, up_to)
+                )
+        # #2378 follow-up (12-01 q3): with derivation on, only a question with an asked-mark gets
+        # an answer — saved or derived. A never-marked question gets no matcher span: a stray hit
+        # (the closing line → q3 at 0.49) still ENDS the previous question's window (``spans``),
+        # but it no longer opens one. A session with no asked-mark at all (transcript only) keeps
+        # the matcher path, as derivation has nothing to derive from there.
+        unsaved = [
+            replace(q, state=QuestionState.PENDING)
+            for q in session.questions
+            if not q.answers and q.id not in answers and (not any_mark or bool(question_marks(q)))
+        ]
+    else:
+        unsaved = [
+            replace(q, state=QuestionState.PENDING) for q in session.questions if not q.answers
+        ]
     if not unsaved:
         return answers
 
+    # #2381 (12-01 call): score against the WHOLE bank, with the questions that already have a span
+    # closed (ASKED) — not against the unsaved ones alone. With only q3/q4/q6/q7 in the index (and
+    # its IDF), a polite re-ask of q5 (0.96 against q5) passed the #2377 gate and was proposed as
+    # q7, handing q7 three lines of q5's answer. Transcript-only sessions are unchanged (nothing
+    # is closed then).
+    open_copy = {q.id: q for q in unsaved}  # PENDING copies; the session is never mutated
+    bank = [open_copy.get(q.id) or replace(q, state=QuestionState.ASKED) for q in session.questions]
     owned = set().union(*saved_regions) if saved_regions else set()
     free = [i for i in range(len(lines)) if i not in owned]  # matcher index → transcript index
     proposals = sorted(
         propose_all(
             [lines[i] for i in free],
-            unsaved,
+            bank,
             route=matcher_route if chat is not None else "lexical",
             min_confidence=min_confidence,
             chat=chat,
@@ -821,13 +909,24 @@ class AnalysisResult:
         return [c for qa in self.analyses for c in qa.contradictions]
 
 
-def _source_docs(session: Session, answers: dict[str, list[TranscriptLine]]) -> dict[str, str]:
+# The candidate's own documents (SI1: these reach a cloud model only with the per-run tick).
+CANDIDATE_DOCS = ("cv", "cover_letter", "previous_summary")
+
+
+def _source_docs(
+    session: Session,
+    answers: dict[str, list[TranscriptLine]],
+    candidate_docs: bool = True,
+) -> dict[str, str]:
     docs: dict[str, str] = {
         "cv": session.candidate.cv,
         "cover_letter": session.candidate.cover_letter,
         "previous_summary": session.candidate.previous_summary,
         "job": session.job.raw_text,
     }
+    if not candidate_docs:  # W3b: cloud analysis without the per-run tick — transcript only
+        for name in CANDIDATE_DOCS:
+            docs.pop(name)
     for qid, span in answers.items():
         text = " ".join(ln.text for ln in span)
         if text:
@@ -1027,15 +1126,49 @@ def analyse(
     matcher_route: str = "lexical",
     min_confidence: float = 0.45,
     second_pass: bool = False,
+    derive_unsaved: bool = False,
+    derived_confidence_factor: float = DERIVED_CONFIDENCE_FACTOR,
+    context_window: int = 0,
+    model_name: str = "",
+    matcher_chat: object | None = None,
+    candidate_docs: bool = True,
+    anchor_lookback_s: float = DEFAULT_ANCHOR_LOOKBACK_SECONDS,
+    unmarked_min_confidence: float | None = None,
 ) -> AnalysisResult:
     """Analyse a whole session's transcript into verified findings + a deterministic fit score.
 
-    The chat provider is injected (``PROFILE=local`` → Ollama, ``PROFILE=api`` → the api provider),
-    so this function is provider-blind (D12). Grounding is verified regardless of which model ran.
+    The chat provider is injected (the ``analysis`` route: Ollama, or a cloud provider), so this
+    function is provider-blind (D12). Grounding is verified regardless of which model ran.
+    ``matcher_chat`` (W3b) = the ``matcher_llm`` route's provider for the llm/hybrid answer
+    matcher (None = ``chat``, as before). ``candidate_docs`` False (W3b, SI1: a cloud analysis
+    without the per-run tick) leaves the CV, cover letter and previous summary out of every
+    prompt — the transcript-only analysis still runs.
+
+    ``context_window`` (#2381, >0 = on; the CLI passes ``llm.analysis_context_window``): every
+    question's prompt is estimated first (``llm.estimate_prompt_tokens``), and if any cannot fit,
+    ``llm.PromptTooLong`` is raised before the first analysis call. 0 = no preflight.
+
+    ``derive_unsaved`` (#2066, opt-in, default off): asked questions with no saved span are read
+    from a derived span (``assign_answers`` 1b); their findings are marked ``derived`` with the
+    span's bounds and their confidence is multiplied by ``derived_confidence_factor`` (< 1). Off,
+    every request and the result are exactly what they were. #2378: a derived span is the same
+    anchored window a live save pins; ``anchor_lookback_s`` = ANSWER_ANCHOR_LOOKBACK_SECONDS.
+    ``unmarked_min_confidence`` (G45, default 0.85; None = ``off``, the W7 rule) =
+    UNMARKED_SPAN_MIN_CONFIDENCE: with
+    derivation on, a never-marked question with a matched line at or above it is derived too.
     """
     report_language = session.languages.report_language or session.languages.primary
+    derived: dict[str, tuple[float, float]] = {}
     answers = assign_answers(
-        session, lines, matcher_route=matcher_route, min_confidence=min_confidence, chat=chat
+        session,
+        lines,
+        matcher_route=matcher_route,
+        min_confidence=min_confidence,
+        chat=matcher_chat if matcher_chat is not None else chat,
+        derive_unsaved=derive_unsaved,
+        derived=derived,
+        anchor_lookback_s=anchor_lookback_s,
+        unmarked_min_confidence=unmarked_min_confidence,
     )
     # #1995: withhold meta/tool talk from what the model reads (and from earlier_answer docs);
     # the unfiltered span stays the grounding scope for the D17 quote check.
@@ -1045,14 +1178,34 @@ def analyse(
         if question.id in answers:
             content[question.id], dropped = filter_meta_lines(answers[question.id], question)
             meta.extend(dropped)
-    docs = _source_docs(session, content)
+    docs = _source_docs(session, content, candidate_docs)
+
+    # #2005: a contradiction may cite only an answer given EARLIER in the call (by span start
+    # time over the UNFILTERED spans); Q's own and every later answer are left out of its docs.
+    q_docs_by_id = {q.id: docs_for_question(docs, answers, q.id) for q in session.questions}
+    # #2381: every prompt is sized BEFORE the first analysis call; one that cannot fit the loaded
+    # window refuses the whole run (a report built on a silently cut prompt is worse than none).
+    prompts = {
+        q.id: build_analysis_prompt(q, content.get(q.id, []), q_docs_by_id[q.id], report_language)
+        for q in session.questions
+    }
+    estimates = {
+        qid: estimate_prompt_tokens(len(p) + len(ANALYSIS_SYSTEM)) for qid, p in prompts.items()
+    }
+    if estimates:
+        logger.info(
+            "largest analysis prompt ~%d tokens (estimate) of a %s-token window",
+            max(estimates.values()),
+            context_window or "unchecked",
+        )
+    oversized = {qid: n for qid, n in estimates.items() if not fits_window(n, context_window)}
+    if oversized:
+        raise PromptTooLong(model_name or "the analyser model", context_window, oversized)
 
     analyses: list[QuestionAnalysis] = []
     rejected: list[RejectedContradiction] = []
     for question in session.questions:
-        # #2005: a contradiction may cite only an answer given EARLIER in the call (by span start
-        # time over the UNFILTERED spans); Q's own and every later answer are left out of its docs.
-        q_docs = docs_for_question(docs, answers, question.id)
+        q_docs = q_docs_by_id[question.id]
         qa = analyse_question(
             question,
             content.get(question.id, []),
@@ -1065,6 +1218,10 @@ def analyse(
         )
         # #2015: record which earlier answers it saw, so "no conflict" ≠ "not compared".
         qa.compared_answers = compared_answer_ids(q_docs, answers)
+        if question.id in derived:  # #2066: labelled, and less sure than a saved span
+            qa.derived = True
+            qa.derived_span = [round(t, 3) for t in derived[question.id]]
+            qa.confidence = round(qa.confidence * derived_confidence_factor, 3)
         analyses.append(qa)
 
     fit = _build_fit(session.job, session.questions, analyses)

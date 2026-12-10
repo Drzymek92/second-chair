@@ -11,10 +11,10 @@
 <script src="/static/workspace.js"></script>
 </head>
 <body>
+<div id="topbar" data-topbar="home"></div>
 <header class="top">
-  <span class="brand" id="brand"><a href="/">Second Chair</a></span>
+  <div id="crumbs"></div>
   <h1 id="job-title" data-i18n="job.h1">Job</h1>
-  <a class="sub" href="/" data-i18n="job.back">← Workspace</a>
   <div class="toolbar" id="display-host"></div>
   <p class="disclosure" id="disclosure"></p>
 </header>
@@ -57,6 +57,7 @@
       <div class="actions"><button type="button" id="paste-add" data-i18n="job.paste_add">Add pasted text</button></div>
       <h3 style="margin-top:12px" data-i18n="job.in_job">In this job</h3>
       <ul class="results" id="offer-docs"></ul>
+      <p class="status" id="offer-status" role="status" aria-live="polite"></p>
     </section>
   </div>
 
@@ -95,6 +96,7 @@
       <div class="field narrow"><label for="g-questions" data-i18n="job.questions">Questions</label><input type="number" id="g-questions" min="1" max="30" step="1"></div>
       <div class="field" style="flex:0 0 auto"><button type="button" class="primary" id="generate" data-i18n="job.generate">Generate draft</button></div>
     </div>
+    <div id="g-ratio"></div>
     <p class="status" id="gen-status" role="status" aria-live="polite"></p>
     <div id="gen-notes"></div>
     <div class="actions" id="draft-actions"></div>
@@ -110,6 +112,7 @@
   <section class="card" id="editor" aria-labelledby="ed-h" hidden>
     <div class="ed-head"><h2 class="card-h" id="ed-h" tabindex="-1" data-i18n="ed.h">Editor</h2><span class="muted" id="ed-stats"></span></div>
     <p class="status warn" id="ed-replaces" role="note"></p>
+    <p class="muted" id="ed-review" role="note"></p>
     <div id="ed-notes"></div>
     <div id="ed-body"></div>
     <div class="sticky-actions">
@@ -132,11 +135,16 @@
         <div class="field"><label for="iv-candidate" data-i18n="iv.candidate">Candidate name</label><input type="text" id="iv-candidate" required maxlength="200"></div>
         <div class="field narrow" style="flex-basis:160px"><label for="iv-date" data-i18n="iv.date">Date</label><input type="date" id="iv-date"></div>
       </div>
-      <div class="row">
-        <div class="field"><label for="iv-cv" data-i18n="pv.cv">CV (needed for CV questions)</label><input type="file" id="iv-cv" accept=".pdf,.docx,.md,.txt"></div>
-        <div class="field"><label for="iv-cover" data-i18n="pv.cover">Cover letter (optional)</label><input type="file" id="iv-cover" accept=".pdf,.docx,.md,.txt"></div>
-        <div class="field"><label for="iv-summary" data-i18n="pv.summary">Previous-conversation summary (optional)</label><input type="file" id="iv-summary" accept=".pdf,.docx,.md,.txt"></div>
+      <!-- #2375: ONE zone for the candidate's documents, each slot shows its file once set -->
+      <div class="drop cand-zone" id="cand-drop" role="group" aria-labelledby="cand-h" aria-describedby="cand-help">
+        <strong id="cand-h" data-i18n="cd.h">Candidate documents</strong>
+        <span class="muted" id="cand-help" data-i18n="cd.help">Drop the CV, cover letter and previous-conversation summary here, or choose each one — PDF, DOCX, MD or TXT</span>
+        <div class="slots" id="cand-slots"></div>
       </div>
+      <input type="file" id="iv-cv" accept=".pdf,.docx,.md,.txt" hidden>
+      <input type="file" id="iv-cover" accept=".pdf,.docx,.md,.txt" hidden>
+      <input type="file" id="iv-summary" accept=".pdf,.docx,.md,.txt" hidden>
+      <p class="status" id="cd-found" role="status" aria-live="polite"></p>
       <p class="muted" data-i18n="pv.docs_note">Candidate documents stay in this interview's folder only.</p>
       <fieldset>
         <legend data-i18n="iv.consent_legend">Consent to record (D18)</legend>
@@ -156,6 +164,7 @@
           <div class="field narrow"><label for="pv-questions" data-i18n="pv.n_job">Job questions</label><input type="number" id="pv-questions" min="1" max="30" step="1"></div>
           <div class="field narrow"><label for="pv-ncv" data-i18n="pv.n_cv">CV questions</label><input type="number" id="pv-ncv" min="1" max="10" step="1"></div>
         </div>
+        <div id="pv-ratio"></div>
       </fieldset>
       <div id="dw-prep" hidden></div>
       <p class="si1" id="si1-prep" hidden></p>
@@ -213,14 +222,28 @@ async function loadJob() {
   renderInfo();
   renderPrep();
   renderPrepForm();
+  renderSlots();
   renderInterviews();
   return true;
+}
+
+// W6a (#2371): breadcrumbs Workspace › Job, and › Interview when a link opened the page at one
+// (?iv=<folder name>, e.g. from the Interviews page): that row is marked and scrolled to once.
+let FOCUS_IV = new URLSearchParams(window.location.search).get("iv") || "";
+let FOCUS_SCROLLED = false;
+function renderCrumbs() {
+  const items = [{ label: t("nav.workspace"), href: "/" },
+    { label: JOB.spec.title, href: "/job/" + encodeURIComponent(SLUG) }];
+  const iv = FOCUS_IV ? ivByName(FOCUS_IV) : null;
+  if (iv) items.push({ label: iv.date + " · " + iv.candidate });
+  mountCrumbs(document.getElementById("crumbs"), items);
 }
 
 function renderHeader() {
   const s = JOB.spec;
   document.title = t("job.title_tpl", { title: s.title });
   document.getElementById("job-title").textContent = s.title;
+  renderCrumbs();
   const d = JOB.disclosure;
   document.getElementById("disclosure").textContent = disclosureText(d);
   renderDrafting();
@@ -336,13 +359,65 @@ document.getElementById("meta-form").addEventListener("submit", async (ev) => {
 });
 
 // ── offer documents ─────────────────────────────────────────────────────────────────────────
+// #2375: an offer document that reads like a CV (the server's deterministic cues) gets a warning;
+// nothing moves without a click. "Move to candidate documents" is offered only while this page
+// still holds the dropped file (OFFER_FILES): it removes the offer copy and puts the file in the
+// CV slot of the interview being prepared. A document from an earlier visit gets Remove + the hint.
+const OFFER_FILES = {};   // stored offer name → the File dropped on this page
+function cueText(c) {
+  if (c.kind === "heading" || c.kind === "title") return "“" + c.text + "”";
+  if (c.kind === "dates") return t("cvw.cue_dates", { n: c.n });
+  return t("cvw.cue_" + c.kind);
+}
+function offerItemHtml(d) {
+  const name = escapeHtml(d.name);
+  const cues = (JOB.cv_warnings || {})[d.name];
+  const removeBtn = (key) => '<button type="button" class="small danger" data-offer-remove="' + name + '">' +
+    escapeHtml(t(key)) + '</button>';
+  const removeHtml = removeBtn("doc.remove");
+  const warnHtml = cues
+    ? '<div class="cv-warn" role="note" data-cv-warn="' + name + '"><p>' +
+        escapeHtml(t("cvw.text", { cues: cues.slice(0, 4).map(cueText).join(", ") })) + '</p>' +
+        '<p class="muted">' + escapeHtml(t(OFFER_FILES[d.name] ? "cvw.move_help" : "cvw.hint")) + '</p>' +
+        '<div class="actions">' + (OFFER_FILES[d.name]
+          ? '<button type="button" class="small primary" data-offer-move="' + name + '">' + escapeHtml(t("cvw.move")) + '</button>' : '') +
+        removeBtn("cvw.remove") + '</div></div>'
+    : '';
+  return '<li class="' + (cues ? "warn" : "ok") + '"><div class="doc-line"><span class="doc-name">' + name +
+    ' <span class="muted">· ' + escapeHtml(d.kind) + ' · ' + escapeHtml(t("count.chars", { n: d.chars })) +
+    '</span></span>' + (cues ? '' : removeHtml) + '</div>' + warnHtml + '</li>';
+}
 function renderOffer() {
   const docs = JOB.spec.offer_docs;
   document.getElementById("offer-docs").innerHTML = docs.length
-    ? docs.map((d) => '<li class="ok">' + escapeHtml(d.name) + ' <span class="muted">· ' + escapeHtml(d.kind) +
-        ' · ' + escapeHtml(t("count.chars", { n: d.chars })) + '</span></li>').join("")
+    ? docs.map(offerItemHtml).join("")
     : '<li>' + escapeHtml(t("job.offer_empty")) + '</li>';
 }
+async function removeOffer(name, moved) {
+  const st = document.getElementById("offer-status");
+  try {
+    await api("DELETE", API + "/offer/" + encodeURIComponent(name));
+    const file = OFFER_FILES[name];
+    delete OFFER_FILES[name];
+    if (moved && file) setSlotFile("cv", file);
+    setStatus(st, "ok", t(moved ? "cvw.moved" : "doc.removed_offer", { name: name }));
+    await loadJob();
+    if (moved) { const pick = document.querySelector('[data-slot-remove="cv"]'); if (pick) pick.focus(); }
+  } catch (e) { setStatus(st, "err", errText(e)); }
+}
+document.getElementById("offer-docs").addEventListener("click", async (ev) => {
+  const rm = ev.target.closest("button[data-offer-remove]");
+  const mv = ev.target.closest("button[data-offer-move]");
+  if (rm) {
+    const name = rm.dataset.offerRemove;
+    if (!(await confirmDialog(t("doc.remove_offer_title"), t("doc.remove_offer_body"), t("doc.remove_confirm"), "jobs/" + SLUG + "/offer/" + name))) return;
+    await removeOffer(name, false);
+  } else if (mv) {
+    const name = mv.dataset.offerMove;
+    if (!(await confirmDialog(t("cvw.move_title"), t("cvw.move_body"), t("cvw.move_confirm"), "jobs/" + SLUG + "/offer/" + name))) return;
+    await removeOffer(name, true);
+  }
+});
 
 async function uploadAll(files) {
   const out = document.getElementById("upload-results");
@@ -353,6 +428,7 @@ async function uploadAll(files) {
     try {
       const r = await uploadFile(API + "/offer", file, JOB.max_upload_mb);
       const doc = r.docs[0];
+      if ((r.cv_warnings || {})[doc.name]) OFFER_FILES[doc.name] = file;   // a move stays possible
       li.className = "ok";
       li.textContent = t("up.ok", { name: file.name, chars: t("count.chars", { n: doc.chars }), stored: doc.name });
     } catch (e) {
@@ -468,12 +544,106 @@ document.getElementById("info-remove").addEventListener("click", async () => {
   } catch (e) { setStatus(st, "err", errText(e)); }
 });
 
+// ── #2373: question types and the type mix (percent) set at generation ──────────────────────
+const KINDS = ["experience", "technical", "knowledge", "behavioural"];
+const RATIO = {};   // form prefix ("g" | "pv") → {kind: the typed value}, kept across re-renders
+const RATIO_REFUSED = {};   // form prefix → the status element showing the page's refusal
+function kindOf(q) { return KINDS.includes(q.kind) ? q.kind : "experience"; }
+// The server's rounding (prep.kind_counts): largest remainder, a tie to the earlier type.
+function kindCounts(ratio, n) {
+  const raw = KINDS.map((k) => (ratio[k] || 0) * n / 100);
+  const out = raw.map((r) => Math.floor(r));
+  let left = n - out.reduce((a, b) => a + b, 0);
+  const order = KINDS.map((_, i) => i).sort((a, b) => ((raw[b] - out[b]) - (raw[a] - out[a])) || a - b);
+  for (let j = 0; j < left; j++) out[order[j]] += 1;
+  const res = {};
+  KINDS.forEach((k, i) => { res[k] = out[i]; });
+  return res;
+}
+// The four inputs as numbers + what is wrong (checked here before sending; the server checks too).
+function readRatio(prefix) {
+  const ratio = {};
+  let bad = false;
+  KINDS.forEach((k) => {
+    const raw = String(RATIO[prefix][k]).trim();
+    const v = raw === "" ? NaN : Number(raw);
+    if (!Number.isInteger(v) || v < 0 || v > 100) bad = true;
+    ratio[k] = v;
+  });
+  const sum = bad ? NaN : KINDS.reduce((a, k) => a + ratio[k], 0);
+  return { ratio: ratio, sum: sum, bad: bad, ok: !bad && sum === 100 };
+}
+function ratioProblem(prefix) {
+  const r = readRatio(prefix);
+  return r.bad ? t("ratio.bad") : (r.sum !== 100 ? t("ratio.off", { sum: r.sum }) : "");
+}
+function renderRatio(prefix, nInputId) {
+  if (!RATIO[prefix]) RATIO[prefix] = Object.assign({}, JOB.defaults.kind_ratio);
+  const host = document.getElementById(prefix + "-ratio");
+  const p = escapeHtml(prefix);
+  host.innerHTML = '<fieldset class="ratio"><legend>' + escapeHtml(t("ratio.legend")) + '</legend>' +
+    '<p class="muted">' + escapeHtml(t("ratio.help")) + '</p><div class="row ratio-row">' +
+    KINDS.map((k) => '<div class="field narrow"><label for="' + p + '-r-' + k + '">' + escapeHtml(t("qkind." + k)) + ' %</label>' +
+      '<input type="number" min="0" max="100" step="1" inputmode="numeric" id="' + p + '-r-' + k + '" data-ratio="' + p + '" data-kind="' + k + '"' +
+      ' data-n="' + escapeHtml(nInputId) + '" value="' + escapeHtml(RATIO[prefix][k]) + '"></div>').join("") +
+    '</div><p class="ratio-total" id="' + p + '-ratio-total" aria-live="polite"></p></fieldset>';
+  updateRatio(prefix, nInputId);
+}
+function updateRatio(prefix, nInputId) {
+  const el = document.getElementById(prefix + "-ratio-total");
+  if (!el) return;
+  const r = readRatio(prefix);
+  const problem = ratioProblem(prefix);
+  const nEl = document.getElementById(nInputId);
+  const n = Number(nEl.value);
+  let msg = problem;
+  if (!problem) {
+    msg = t("ratio.total", { sum: r.sum });
+    if (Number.isInteger(n) && n > 0) {
+      const c = kindCounts(r.ratio, n);
+      msg += " · " + t("ratio.counts", { n: n, list: KINDS.map((k) => t("qkind." + k) + " " + c[k]).join(" · ") });
+    }
+  }
+  el.textContent = msg;
+  el.classList.toggle("off", !!problem);
+  // the page's refusal (ratioOrRefuse) goes away once the mix is fixed
+  const refusedIn = RATIO_REFUSED[prefix];
+  if (!problem && refusedIn) {
+    if (refusedIn.textContent === refusedIn.dataset.ratioMsg) setStatus(refusedIn, "", "");
+    delete RATIO_REFUSED[prefix];
+  }
+  document.querySelectorAll('[data-ratio="' + CSS.escape(prefix) + '"]').forEach((inp) => {
+    if (problem) inp.setAttribute("aria-invalid", "true"); else inp.removeAttribute("aria-invalid");
+    if (problem) inp.setAttribute("aria-describedby", prefix + "-ratio-total"); else inp.removeAttribute("aria-describedby");
+  });
+}
+document.addEventListener("input", (ev) => {
+  const el = ev.target;
+  if (el.dataset && el.dataset.ratio) {
+    RATIO[el.dataset.ratio][el.dataset.kind] = el.value;
+    updateRatio(el.dataset.ratio, el.dataset.n);
+  } else if (el.id === "g-questions") updateRatio("g", "g-questions");
+  else if (el.id === "pv-questions") updateRatio("pv", "pv-questions");
+});
+// The page's own check before a request: a message where the recruiter looks, focus on the mix.
+function ratioOrRefuse(prefix, statusEl) {
+  const problem = ratioProblem(prefix);
+  if (!problem) return readRatio(prefix).ratio;
+  setStatus(statusEl, "err", problem);
+  statusEl.dataset.ratioMsg = problem;
+  RATIO_REFUSED[prefix] = statusEl;
+  const first = document.getElementById(prefix + "-r-" + KINDS[0]);
+  if (first) first.focus();
+  return null;
+}
+
 // ── prep: generate, draft, templates ────────────────────────────────────────────────────────
 function renderPrep() {
   const g = document.getElementById("g-minutes");
   if (!g.value) g.value = (JOB.spec.plan && JOB.spec.plan.target_minutes) || JOB.defaults.target_minutes;
   const n = document.getElementById("g-questions");
   if (!n.value) n.value = JOB.defaults.n_questions;
+  renderRatio("g", "g-questions");
   const acts = document.getElementById("draft-actions");
   let html = "";
   if (JOB.has_draft) html += '<button type="button" class="primary" data-act="review-draft">' + escapeHtml(t("prep.review_draft")) + '</button>';
@@ -490,7 +660,8 @@ function renderPrep() {
     : '<option value="">' + escapeHtml(t("prep.no_templates")) + '</option>';
   updatePrepButtons();
   const task = JOB.task;  // a model task still running (e.g. after a reload) — resume its progress
-  if (task && !POLL && (task.target === SLUG || task.target.startsWith(SLUG + "/"))) watchTask(task);
+  // (#2376: a "profile" task — the name/title read — is followed by its own caller, not here)
+  if (task && !POLL && task.kind !== "profile" && (task.target === SLUG || task.target.startsWith(SLUG + "/"))) watchTask(task);
 }
 
 function updatePrepButtons() {
@@ -513,10 +684,13 @@ document.getElementById("draft-actions").addEventListener("click", async (ev) =>
 
 document.getElementById("generate").addEventListener("click", async () => {
   const st = document.getElementById("gen-status");
+  const ratio = ratioOrRefuse("g", st);   // #2373: the type mix, checked here first
+  if (!ratio) return;
   try {
     const task = await api("POST", API + "/generate", Object.assign({
       target_minutes: Number(document.getElementById("g-minutes").value),
       n_questions: Number(document.getElementById("g-questions").value),
+      kind_ratio: ratio,
     }, dwChoice("gen", false)));
     watchTask(task);
   } catch (e) {
@@ -532,7 +706,7 @@ function partText(tk, name) {
   const p = tk.parts && tk.parts[name];
   if (!p) return "";
   let state;
-  if (p.state === "running") state = t(p.calls <= 1 ? "task.call1" : "task.call2");
+  if (p.state === "running") state = t(tk.reviewing ? "task.call_review" : (p.calls <= 1 ? "task.call1" : "task.call2"));
   else if (p.state === "skipped") state = t(name === "job" ? "pv.state_skipped_job" : "pv.state_skipped_cv");
   else state = t(PART_STATE[p.state] || "pv.state_pending");
   return t("pv.part_line", { part: t(PART_HEAD[name]), state: state });
@@ -549,7 +723,7 @@ function taskLine(tk) {
   return t("task.line", {
     what: t(tk.kind === "tailor" ? "task.what_tailor" : "task.what_generate"),
     s: Math.round(tk.elapsed_s),
-    call: t(tk.calls <= 1 ? "task.call1" : "task.call2"),
+    call: t(tk.reviewing ? "task.call_review" : (tk.calls <= 1 ? "task.call1" : "task.call2")),  // W4b
   });
 }
 
@@ -664,8 +838,46 @@ function toEdQuestion(q) {
     requirement_ids: (q.requirement_ids || []).slice(),
     assesses_language: !!q.assesses_language,
     ask_language: q.ask_language || "",
+    kind: kindOf(q),       // #2373: an older question without one reads as "experience"
     cv: !!q.cv_tailored,   // D29 note 11-25: candidate data — this interview only
   };
+}
+// #2373: the "Type" select of a question (job editor and CV editor)
+function kindSelectHtml(id, attrsHtml, q) {
+  return '<div class="field narrow q-kind"><label for="' + escapeHtml(id) + '">' + escapeHtml(t("q.kind")) + '</label>' +
+    '<select id="' + escapeHtml(id) + '" ' + attrsHtml + '>' +
+    KINDS.map((k) => '<option value="' + k + '"' + (k === kindOf(q) ? " selected" : "") + '>' + escapeHtml(t("qkind." + k)) + '</option>').join("") +
+    '</select></div>';
+}
+function kindChipHtml(q) {
+  const k = kindOf(q);
+  return '<span class="chip kind" data-kind="' + k + '" title="' + escapeHtml(t("q.kind_title")) + '">' + escapeHtml(t("qkind." + k)) + '</span>';
+}
+// #2373: the plan grouped by type — a count per group (job questions; CV questions are listed
+// apart, they do not count toward the mix) and, for a fresh draft, the count the mix asked for.
+function typeGroupHtml(k) {
+  const qs = allQs();
+  const req = ED.kindCounts || {};
+  const job = qs.filter((q) => !q.cv && kindOf(q) === k);
+  const cv = qs.filter((q) => q.cv && kindOf(q) === k);
+  const all = job.concat(cv);
+  const lang = langs()[0];
+  return '<li class="type-group" data-kind="' + escapeHtml(k) + '"><div class="type-head">' + kindChipHtml({ kind: k }) +
+    ' <span class="type-count">' + escapeHtml(t("count.questions", { n: job.length })) +
+    (cv.length ? ' + ' + escapeHtml(t("count.cv_questions", { n: cv.length })) : '') + '</span>' +
+    (k in req ? ' <span class="muted">(' + escapeHtml(t("types.requested", { n: req[k] })) + ')</span>' : '') + '</div>' +
+    (all.length
+      ? '<ul class="type-qs">' + all.map((q) => '<li><span class="idtag">' + escapeHtml(q.id) + '</span> ' +
+          escapeHtml((q.text[lang] || "").slice(0, 90)) + '</li>').join("") + '</ul>'
+      : '<p class="empty">' + escapeHtml(t("types.none")) + '</p>') + '</li>';
+}
+function typesHtml() {
+  return '<h3 style="margin-top:14px">' + escapeHtml(t("types.h")) + '</h3><ul class="types">' +
+    KINDS.map(typeGroupHtml).join("") + '</ul>';
+}
+function renderTypes() {
+  const host = document.getElementById("ed-types");
+  if (host && ED) host.innerHTML = typesHtml();
 }
 // D15 note 11-25 (#2059) "Ask in": the session language the interviewer asks a question in. ""
 // = the default rule — the assessed language for a language-check question, else the main one.
@@ -727,8 +939,9 @@ async function openDraft() {
   try {
     const d = await api("GET", API + "/draft");
     buildEditor("draft", d.requirements, d.questions, d.plan, d.target_minutes, {
-      stats: d.stats, ungrounded: d.ungrounded,
+      stats: d.stats, ungrounded: d.ungrounded, kindCounts: d.kind_counts || {},
       replaces: d.replaces_bank ? JOB.spec.questions.length : 0,   // #2067: a "regenerate" draft
+      register: d.pl_register || "", review: d.pl_review || null,   // W4b (#2374)
     });
     showEditor();
     showNotes(document.getElementById("ed-notes"), d.warnings, t("ed.notes_draft"), document.getElementById("ed-h"));
@@ -746,6 +959,8 @@ async function openPrepare(name) {
       iv: name, candidate: v.candidate, jobSource: v.job_source, cvQuotes: v.cv_quotes || {},
       cvUngrounded: v.cv_ungrounded || [], ungrounded: v.ungrounded, stats: v.stats.job || v.stats.cv,
       statsJob: v.stats.job, statsCv: v.stats.cv, replaces: v.replaces_bank || 0,
+      kindCounts: v.kind_counts || {},
+      register: v.pl_register || "", reviewJob: (v.pl_review || {}).job, reviewCv: (v.pl_review || {}).cv,
     });
     showEditor();
     showNotes(document.getElementById("ed-notes"), v.warnings, t("pv.notes"), document.getElementById("ed-h"));
@@ -781,6 +996,28 @@ function labelEditor() {
   // #2067: a "regenerate" draft is shown in place of the bank — say what Accept does to it
   document.getElementById("ed-replaces").textContent = ED.replaces
     ? t("pv.replaces_bank", { questions: t("count.questions", { n: ED.replaces }) }) : "";
+  // W4b (#2374): the register and the PL review pass — ran / fell back / off, per part
+  const reviews = prepare
+    ? [["pv.part_job", ED.reviewJob], ["pv.part_cv", ED.reviewCv]].filter((p) => reviewLine(p[1]))
+      .map((p) => t(p[0]) + ": " + reviewLine(p[1])).join(" · ")
+    : reviewLine(ED.review);
+  const rv = document.getElementById("ed-review");
+  rv.textContent = reviews;
+  const fell = [ED.review, ED.reviewJob, ED.reviewCv].some((r) => r && r.fell_back);
+  rv.classList.toggle("status", fell);
+  rv.classList.toggle("warn", fell);
+  rv.classList.toggle("muted", !fell);
+}
+// W4b: one draft's PL review record → its line ("" = no "pl" session language, or older than W4b)
+function reviewLine(r) {
+  if (!r || !ED.register || r.skipped === "no_polish") return "";
+  const register = t("ed.register." + ED.register);
+  if (r.skipped === "off") return t("ed.review_off", { register: register });
+  if (!r.ran) return "";
+  const who = draftedBy(r);
+  if (r.fell_back) return t("ed.review_fell_back", { register: register, who: who });
+  return t("ed.review_ran", { register: register, who: who, changed: (r.changed || []).length,
+    n: r.reviewed || 0, s: Math.round(r.wall_seconds) });
 }
 function showEditor() {
   const sec = document.getElementById("editor");
@@ -893,7 +1130,7 @@ function questionHtml(q, sec, i) {
     : '';
   const cvFlagged = q.cv && ED.cvUngrounded && ED.cvUngrounded.includes(q.id);
   return '<li class="q' + (q.cv ? ' cv' : '') + '" data-uid="' + u + '">' +
-    '<div class="q-top"><span class="idtag">' + escapeHtml(q.id) + '</span>' +
+    '<div class="q-top"><span class="idtag">' + escapeHtml(q.id) + '</span>' + kindChipHtml(q) +
     (q.cv ? '<span class="chip info">' + escapeHtml(t("pv.only_chip")) + '</span>' : '') +
     (cvFlagged ? '<span class="chip warn">' + escapeHtml(t("cv.flag")) + '</span>' : '') +
     (q.assesses_language ? '<span class="chip info">' + escapeHtml(t("chip.assesses")) + '</span>' : '') +
@@ -903,7 +1140,10 @@ function questionHtml(q, sec, i) {
     '<button type="button" class="small danger" data-uid="' + u + '" data-act="q-remove">' + escapeHtml(t("common.remove")) + '</button></div>' +
     cvHtml + errsHtml(fieldErrs(q.uid, "_")) +
     '<div class="grid two">' + wordingsHtml + '</div>' +
+    '<div class="row q-selects">' +
+    kindSelectHtml("f-" + q.uid + "-kind", 'data-uid="' + u + '" data-field="qkind"' + invalidAttrHtml(q.uid, "qkind"), q) +
     askSelectHtml("f-" + q.uid + "-ask", 'data-uid="' + u + '" data-field="ask"' + invalidAttrHtml(q.uid, "ask"), q, langs(), JOB.spec.languages.assess_language) +
+    '</div>' + errsHtml(fieldErrs(q.uid, "qkind")) +
     errsHtml(fieldErrs(q.uid, "ask")) +
     '<div class="grid two"><div class="field"><label for="f-' + u + '-intent">' + escapeHtml(t("q.intent")) + '</label>' +
     '<input type="text" id="f-' + u + '-intent" data-uid="' + u + '" data-field="intent" value="' + escapeHtml(q.intent) + '"' + invalidAttrHtml(q.uid, "intent") + '>' +
@@ -953,6 +1193,7 @@ function renderEditor(focus) {
     '<h3>' + escapeHtml(t("ed.req_h")) + '</h3>' + errsHtml(ED.generalReq) +
     '<ul class="plain">' + ED.requirements.map(reqHtml).join("") + '</ul>' +
     '<div class="actions"><button type="button" class="small" data-act="req-add">' + escapeHtml(t("ed.req_add")) + '</button></div>' +
+    '<div id="ed-types">' + typesHtml() + '</div>' +
     '<h3 style="margin-top:14px">' + escapeHtml(t("ed.plan_h")) + '</h3>' +
     '<div class="row"><div class="field narrow"><label for="ed-target">' + escapeHtml(t("ed.target")) + '</label>' +
     '<input type="number" id="ed-target" min="6" max="240" step="1" data-field="target" value="' + escapeHtml(ED.target) + '"></div>' +
@@ -1012,7 +1253,7 @@ document.getElementById("ed-body").addEventListener("input", (ev) => {
   if (f === "minutes") { findSec(u).minutes = el.value; markDirty(); updateTotal(); return; }
   const hit = findQ(u);
   if (!hit) return;
-  if (f === "wording") hit.q.text[el.dataset.lang] = el.value;
+  if (f === "wording") { hit.q.text[el.dataset.lang] = el.value; renderTypes(); }
   else if (f === "intent") hit.q.intent = el.value;
   else if (f === "signals") hit.q.signals = el.value;
   else return;
@@ -1034,6 +1275,12 @@ document.getElementById("ed-body").addEventListener("change", (ev) => {
   } else if (f === "ask") {
     hit.q.ask_language = el.value;
     markDirty();
+  } else if (f === "qkind") {   // #2373: the chip and the by-type view follow, focus stays put
+    hit.q.kind = el.value;
+    markDirty();
+    const chip = el.closest("li.q").querySelector(".q-top .chip.kind");
+    if (chip) chip.outerHTML = kindChipHtml(hit.q);
+    renderTypes();
   } else if (f === "assesses") {
     hit.q.assesses_language = el.checked;
     markDirty();
@@ -1153,7 +1400,7 @@ function editorPayload() {
         id: q.id, text: Object.assign({}, q.text), intent: q.intent,
         expected_signals: q.signals.split("\n").map((x) => x.trim()).filter(Boolean),
         requirement_ids: q.requirement_ids.slice(), assesses_language: q.assesses_language,
-        ask_language: q.ask_language,
+        ask_language: q.ask_language, kind: q.kind,
       })),
       plan: { sections: real.map((s) => ({ name: s.name, minutes: num(s.minutes), question_ids: s.qs.map((q) => q.id) })) },
     },
@@ -1179,7 +1426,7 @@ function placeErrors(e, qOrder, real) {
     } else if ((x = /^questions\[(\d+)\]/.exec(m)) && qOrder[Number(x[1])]) {
       const u = qOrder[Number(x[1])].uid;
       const lang = /session language '([^']+)'/.exec(m);
-      put(u, lang ? "text-" + lang[1] : /ask_language/.test(m) ? "ask" : /intent/.test(m) ? "intent" : /expected_signals/.test(m) ? "signals"
+      put(u, lang ? "text-" + lang[1] : /question kind/.test(m) ? "qkind" : /ask_language/.test(m) ? "ask" : /intent/.test(m) ? "intent" : /expected_signals/.test(m) ? "signals"
         : /requirement/.test(m) ? "links" : "_");
     } else if ((x = /^plan\.sections\[(\d+)\]/.exec(m)) && real[Number(x[1])]) {
       put(real[Number(x[1])].uid, /minutes/.test(m) ? "minutes" : "_");
@@ -1295,24 +1542,207 @@ function renderPrepForm() {
   const nq = document.getElementById("pv-questions");
   if (!nq.value) nq.value = JOB.defaults.n_questions;
   nq.disabled = !!n && !regen.checked;
+  renderRatio("pv", "pv-questions");   // #2373: only used when the job questions are drafted
+  document.querySelectorAll('[data-ratio="pv"]').forEach((inp) => { inp.disabled = nq.disabled; });
   const ncv = document.getElementById("pv-ncv");
   if (!ncv.value) ncv.value = JOB.defaults.n_cv_questions;
+  prefillInformedBy();
   renderDrafting();   // the run's line follows what Generate would draft
 }
 document.getElementById("pv-regen").addEventListener("change", renderPrepForm);
 
+// W6b (#2380, D18/D30): "Who informed the candidate" starts from the Settings page's interviewer
+// name while it is empty — never over what the recruiter typed (clearing it counts as typing),
+// and an empty Settings name leaves it empty. Page-side only: a recorded consent never changes.
+function interviewerName() { return (JOB && JOB.defaults && JOB.defaults.interviewer_name) || ""; }
+function prefillInformedBy() {
+  const el = document.getElementById("iv-informed-by");
+  const name = interviewerName();
+  if (!el.dataset.typed && el.value === "" && name) {
+    el.value = name;
+    el.dataset.prefilled = name;
+  }
+}
+document.getElementById("iv-informed-by").addEventListener("input", (ev) => {
+  ev.target.dataset.typed = "1";   // theirs now: no later pre-fill touches it
+});
+document.getElementById("iv-form").addEventListener("reset", () => {
+  const el = document.getElementById("iv-informed-by");
+  delete el.dataset.typed;
+  delete el.dataset.prefilled;
+});
+
 const DOC_INPUTS = { cv: "iv-cv", cover_letter: "iv-cover", previous_summary: "iv-summary" };
 const DOC_LABELS = { cv: "pv.doc_cv", cover_letter: "pv.doc_cover", previous_summary: "pv.doc_summary" };
+const SLOT_TITLES = { cv: "cd.cv", cover_letter: "cd.cover", previous_summary: "cd.summary" };
+const SLOT_HELP = { cv: "cd.cv_help", cover_letter: "cd.optional", previous_summary: "cd.optional" };
+
+// ── #2375: the ONE candidate-documents zone (three slots over the three hidden inputs) ────────
+function slotFile(kind) { return document.getElementById(DOC_INPUTS[kind]).files[0] || null; }
+function renderSlots() {
+  document.getElementById("cand-slots").innerHTML = Object.keys(DOC_INPUTS).map((kind) => {
+    const f = slotFile(kind);
+    const k = escapeHtml(kind);
+    const titleHtml = '<strong>' + escapeHtml(t(SLOT_TITLES[kind])) + '</strong>';
+    const setHtml = f ? titleHtml + '<span class="slot-file" data-slot-file="' + k + '">' + escapeHtml(f.name) + '</span>' +
+      '<button type="button" class="small danger" data-slot-remove="' + k + '" aria-label="' +
+      escapeHtml(t("cd.remove_aria", { doc: t(SLOT_TITLES[kind]), name: f.name })) + '">' + escapeHtml(t("doc.remove")) + '</button>' : '';
+    const pickHtml = f ? '' : '<button type="button" class="slot-pick" data-slot-pick="' + k + '">' + titleHtml +
+      '<span class="muted">' + escapeHtml(t(SLOT_HELP[kind])) + '</span></button>';
+    return '<div class="slot' + (f ? ' set' : '') + '" data-slot="' + k + '">' + setHtml + pickHtml + '</div>';
+  }).join("");
+}
+function setSlotFile(kind, file) {
+  const input = document.getElementById(DOC_INPUTS[kind]);
+  const dt = new DataTransfer();
+  if (file) dt.items.add(file);
+  input.files = dt.files;
+  input.removeAttribute("aria-invalid");
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+// a file dropped on the zone (not on one slot): its name says which slot, else the first free one
+function slotFor(file, taken) {
+  const n = file.name.toLowerCase();
+  const guess = /(cover|motyw|list)/.test(n) ? "cover_letter"
+    : /(summary|podsum|notat|notes)/.test(n) ? "previous_summary"
+    : /(cv|resume|r[eé]sum|życiorys|zyciorys)/.test(n) ? "cv" : "";
+  if (guess && !taken.has(guess)) return guess;
+  return Object.keys(DOC_INPUTS).find((k) => !taken.has(k) && !slotFile(k)) || "";
+}
+const candZone = document.getElementById("cand-drop");
+candZone.addEventListener("dragover", (ev) => {
+  ev.preventDefault();
+  candZone.classList.add("over");
+  document.querySelectorAll("#cand-slots .slot").forEach((s) => s.classList.toggle("over", s.contains(ev.target)));
+});
+candZone.addEventListener("dragleave", (ev) => {
+  if (!candZone.contains(ev.relatedTarget)) {
+    candZone.classList.remove("over");
+    document.querySelectorAll("#cand-slots .slot.over").forEach((s) => s.classList.remove("over"));
+  }
+});
+candZone.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  candZone.classList.remove("over");
+  const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+  const slot = ev.target.closest && ev.target.closest("[data-slot]");
+  const taken = new Set();
+  files.forEach((f, i) => {
+    const kind = (slot && i === 0) ? slot.dataset.slot : slotFor(f, taken);
+    if (kind) { taken.add(kind); setSlotFile(kind, f); }
+  });
+});
+candZone.addEventListener("click", async (ev) => {
+  const pick = ev.target.closest("[data-slot-pick]");
+  const rm = ev.target.closest("[data-slot-remove]");
+  if (pick) document.getElementById(DOC_INPUTS[pick.dataset.slotPick]).click();
+  if (rm) {
+    const kind = rm.dataset.slotRemove;
+    const f = slotFile(kind);
+    if (!(await confirmDialog(t("cd.clear_title"), t("cd.clear_body"), t("doc.remove_confirm"), f ? f.name : ""))) return;
+    setSlotFile(kind, null);
+    const again = document.querySelector('[data-slot-pick="' + CSS.escape(kind) + '"]');
+    if (again) again.focus();
+  }
+});
+Object.keys(DOC_INPUTS).forEach((kind) => {
+  document.getElementById(DOC_INPUTS[kind]).addEventListener("change", () => {
+    renderSlots();
+    if (kind === "cv") readCvProfile();
+  });
+});
+
+// ── #2376: name + current title read from the CV (the rules; a model only when they find nothing)
+// A suggestion (D29): "Candidate name" is filled only while it is empty or still holds the last
+// suggestion — never over what the recruiter typed. A model-found title travels with the form.
+let CV_HINT = null;   // {name, title} from the model fallback, sent back with the form
+let CV_SEQ = 0;
+function prefillName(name) {
+  const el = document.getElementById("iv-candidate");
+  if (!name || (el.value.trim() && el.value !== el.dataset.prefilled)) return false;
+  el.value = name;
+  el.dataset.prefilled = name;
+  return true;
+}
+function showFound(p, extra) {
+  const st = document.getElementById("cd-found");
+  if (!p || !(p.name || p.title)) { setStatus(st, extra ? "warn" : "", extra || ""); return; }
+  const what = [p.name, p.title].filter(Boolean).join(" · ");
+  setStatus(st, "ok", t(p.source === "model" ? "cd.found_model" : "cd.found", { what: what }) + (extra ? " " + extra : ""));
+}
+async function pollProfile(task, seq) {
+  for (let i = 0; i < 240 && (seq === null || seq === CV_SEQ); i++) {   // ≤ 2 min; null = a row
+    await new Promise((r) => setTimeout(r, 500));
+    let tk;
+    try { tk = await api("GET", "/api/tasks/" + encodeURIComponent(task.id)); } catch (e) { return null; }
+    if (tk.state !== "running") return tk;
+  }
+  return null;
+}
+async function readCvProfile() {
+  const seq = ++CV_SEQ;
+  CV_HINT = null;
+  const nameEl = document.getElementById("iv-candidate");
+  const f = slotFile("cv");
+  if (!f) {
+    if (nameEl.dataset.prefilled && nameEl.value === nameEl.dataset.prefilled) nameEl.value = "";
+    delete nameEl.dataset.prefilled;
+    showFound(null);
+    return;
+  }
+  const st = document.getElementById("cd-found");
+  setStatus(st, "busy", t("cd.reading"));
+  let r;
+  try {
+    r = await uploadFile(API + "/cv-profile", f, JOB.max_upload_mb,
+      { "X-Prep": encodeURIComponent(JSON.stringify(dwChoice("prep", true))) });
+  } catch (e) {
+    if (seq === CV_SEQ) setStatus(st, "err", t("cd.read_failed", { msg: errText(e) }));
+    return;
+  }
+  if (seq !== CV_SEQ) return;
+  if (r.profile && (r.profile.name || r.profile.title)) {
+    prefillName(r.profile.name);
+    showFound(r.profile);
+    return;
+  }
+  if (!r.task) { showFound(null, t(r.fallback === "busy" ? "cd.none_busy" : "cd.none")); return; }
+  setStatus(st, "busy", t("cd.asking_model"));
+  const tk = await pollProfile(r.task, seq);
+  if (seq !== CV_SEQ) return;
+  const p = tk && tk.state === "done" && tk.result ? tk.result.profile : null;
+  if (p && (p.name || p.title)) {
+    CV_HINT = { name: p.name, title: p.title };
+    prefillName(p.name);
+    showFound(p);
+  } else {
+    showFound(null, tk && tk.state === "error" ? t("cd.model_failed", { msg: tk.message || tk.error }) : t("cd.none"));
+  }
+}
+document.getElementById("iv-candidate").addEventListener("input", (ev) => {
+  if (ev.target.value !== ev.target.dataset.prefilled) delete ev.target.dataset.prefilled;   // typed: theirs now
+});
 
 function ivForm() {
   const agreed = document.getElementById("iv-agreed").checked;
   const by = document.getElementById("iv-informed-by").value;
   const how = document.getElementById("iv-method").value;
-  return {
+  const form = {
     candidate: document.getElementById("iv-candidate").value,
     date: document.getElementById("iv-date").value,
     consent: (agreed || by || how) ? { informed_by: by, method: how, candidate_agreed: agreed } : null,
   };
+  if (CV_HINT && slotFile("cv")) form.cv_hint = CV_HINT;   // #2376: a model-found title (rules found none)
+  return form;
+}
+
+// after the form was sent: the slots, the suggestion and its note start empty again
+function clearCandidateDocs() {
+  CV_SEQ++;
+  CV_HINT = null;
+  delete document.getElementById("iv-candidate").dataset.prefilled;
+  showFound(null);
+  renderSlots();
 }
 
 function resetIvForm() {
@@ -1320,6 +1750,7 @@ function resetIvForm() {
   if (DW.prep) DW.prep.send = false;   // the tick is per run, never carried to the next one
   document.getElementById("iv-date").value = todayIso();
   Object.values(DOC_INPUTS).forEach((id) => document.getElementById(id).removeAttribute("aria-invalid"));
+  clearCandidateDocs();
   renderPrepForm();
 }
 
@@ -1332,13 +1763,17 @@ async function submitPrepare(generate) {
   const parts = Object.keys(DOC_INPUTS)
     .map((kind) => ({ kind: kind, file: document.getElementById(DOC_INPUTS[kind]).files[0] }))
     .filter((p) => p.file);
+  // #2373: the type mix goes with a run that drafts the job questions (checked here first)
+  const draftsJob = generate && !document.getElementById("pv-questions").disabled;
+  const ratio = draftsJob ? ratioOrRefuse("pv", st) : null;
+  if (draftsJob && !ratio) return;
   const form = Object.assign(ivForm(), {
     generate: generate,
     regenerate_job: document.getElementById("pv-regen").checked,
     target_minutes: Number(document.getElementById("pv-minutes").value),
     n_questions: Number(document.getElementById("pv-questions").value),
     n_cv: Number(document.getElementById("pv-ncv").value),
-  }, dwChoice("prep", parts.some((p) => p.kind === "cv")));
+  }, ratio ? { kind_ratio: ratio } : {}, dwChoice("prep", parts.some((p) => p.kind === "cv")));
   Object.values(DOC_INPUTS).forEach((id) => document.getElementById(id).removeAttribute("aria-invalid"));
   setStatus(st, "busy", t(parts.length ? "pv.reading" : "iv.creating"));
   showNotes(document.getElementById("pv-notes"), [], "");
@@ -1374,14 +1809,7 @@ document.getElementById("iv-form").addEventListener("submit", async (ev) => {
     await submitPrepare(false);
     return;
   }
-  const agreed = document.getElementById("iv-agreed").checked;
-  const by = document.getElementById("iv-informed-by").value;
-  const how = document.getElementById("iv-method").value;
-  const form = {
-    candidate: document.getElementById("iv-candidate").value,
-    date: document.getElementById("iv-date").value,
-    consent: (agreed || by || how) ? { informed_by: by, method: how, candidate_agreed: agreed } : null,
-  };
+  const form = ivForm();
   const cvInput = document.getElementById("iv-cv");
   const cv = cvInput.files[0];
   setStatus(st, "busy", t(cv ? "iv.reading_cv" : "iv.creating"));
@@ -1409,6 +1837,7 @@ document.getElementById("iv-form").addEventListener("submit", async (ev) => {
     (cv ? " " + t("iv.cv_stored") : "");
   document.getElementById("iv-form").reset();
   document.getElementById("iv-date").value = todayIso();
+  clearCandidateDocs();
   setStatus(st, "ok", msg);
   await loadJob();
 });
@@ -1434,7 +1863,7 @@ function ivHtml(iv) {
     (iv.served ? '<span class="chip info">' + escapeHtml(t("chip.in_a_cockpit")) + '</span>' : '');
   const consentFormHtml = iv.consent_ok ? '' :
     '<fieldset><legend>' + escapeHtml(t("iv.record_consent")) + '</legend><div class="row">' +
-    '<div class="field"><label for="c-' + n + '-by">' + escapeHtml(t("iv.informed_by")) + '</label><input type="text" id="c-' + n + '-by" data-c="by"></div>' +
+    '<div class="field"><label for="c-' + n + '-by">' + escapeHtml(t("iv.informed_by")) + '</label><input type="text" id="c-' + n + '-by" data-c="by" maxlength="200" value="' + escapeHtml(interviewerName()) + '"></div>' +
     '<div class="field"><label for="c-' + n + '-how">' + escapeHtml(t("iv.method")) + '</label><input type="text" id="c-' + n + '-how" data-c="how" list="consent-methods"></div></div>' +
     '<label class="inline"><input type="checkbox" data-c="agreed"> ' + escapeHtml(t("iv.agreed")) + '</label>' +
     '<div class="actions"><button type="button" class="small" data-act="consent" data-iv="' + n + '">' + escapeHtml(t("iv.record_consent")) + '</button></div></fieldset>';
@@ -1444,17 +1873,18 @@ function ivHtml(iv) {
   const reviewHtml = JOB.has_draft
     ? '<button type="button" class="small primary" data-act="prep-review" data-iv="' + n + '">' + escapeHtml(t("pv.review")) + '</button>'
     : (iv.has_cv_draft ? '<button type="button" class="small primary" data-act="cv-review" data-iv="' + n + '">' + escapeHtml(t("iv.review_tailored")) + '</button>' : '');
+  // #2375: the CV sits with the other two documents (below), not in the action bar
   const cvPartHtml = reviewHtml + (iv.has_cv
     ? '<button type="button" class="small" data-act="tailor" data-iv="' + n + '"' + (POLL ? " disabled" : "") + '>' + escapeHtml(t("iv.tailor")) + '</button>'
-    : '<label class="inline" for="cv-' + n + '">' + escapeHtml(t("iv.add_cv")) + ' <input type="file" id="cv-' + n + '" accept=".pdf,.docx,.md,.txt" data-act-file="cv" data-iv="' + n + '"></label>');
-  // D28 note 11-25: the candidate's other documents (add/replace) and the job's info pack copy
+    : '');
+  // D28 note 11-25 + #2375: the candidate's three documents together (add / replace / remove)
+  // and the job's info pack copy
   const showInfo = !!(JOB.info || iv.has_info);
-  const docsHtml = '<details><summary>' + escapeHtml(t("pv.docs_summary")) + '</summary>' +
-    '<div class="row" style="margin-top:8px">' + docFieldHtml(iv, "cover_letter") + docFieldHtml(iv, "previous_summary") + '</div>' +
+  const docsHtml = '<div class="cand-docs" role="group" aria-label="' + escapeHtml(t("cd.h")) + '">' +
+    Object.keys(DOC_INPUTS).map((kind) => docFieldHtml(iv, kind)).join("") + '</div>' +
     (showInfo ? '<div class="actions"><button type="button" class="small" data-act="info-refresh" data-iv="' + n + '"' +
       (iv.info_current ? ' disabled' : '') + '>' + escapeHtml(t("pv.info_refresh")) + '</button><span class="muted">' +
-      escapeHtml(t(iv.info_current ? "pv.info_same" : "pv.info_differs")) + '</span></div>' : '') +
-    '</details>';
+      escapeHtml(t(iv.info_current ? "pv.info_same" : "pv.info_differs")) + '</span></div>' : '');
   const cockpitHtml = iv.cockpit_url
     ? '<a class="btn primary" href="' + escapeHtml(cockpitHref(iv.cockpit_url)) + '" target="_blank" rel="noopener">' + escapeHtml(t("iv.cockpit_tab")) + '</a>' +
       '<button type="button" class="small" data-act="cockpit-stop" data-iv="' + n + '">' + escapeHtml(t("iv.cockpit_stop")) + '</button>'
@@ -1462,38 +1892,78 @@ function ivHtml(iv) {
       (iv.consent_ok && !iv.served ? '' : ' disabled') + '>' + escapeHtml(t("iv.cockpit_open")) + '</button>' +
       (iv.consent_ok ? (iv.served ? '<span class="muted">' + escapeHtml(t("iv.served_other")) + '</span>' : '')
         : '<span class="muted">' + escapeHtml(t("iv.consent_first")) + '</span>');
-  const reportsHtml = iv.reports.length
-    ? '<p class="meta">' + escapeHtml(t("iv.reports")) + ' ' + iv.reports.map((r) => '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">' + escapeHtml(r.name) + '</a>').join(" · ") + '</p>'
+  // #2381: an `analyse` run refused before any model call leaves its reason here (ids/sizes only)
+  const ar = iv.analysis_refused;
+  const refusedHtml = ar
+    ? '<p class="status warn" role="note" data-analysis-refused>' + escapeHtml(t("iv.analysis_refused", { at: ar.at, need: ar.need, model: ar.model, window: ar.window })) + '</p>'
     : '';
+  const reportsHtml = (iv.reports.length
+    ? '<p class="meta">' + escapeHtml(t("iv.reports")) + ' ' + iv.reports.map((r) => '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">' + escapeHtml(r.name) + '</a>').join(" · ") + '</p>'
+    : '') + refusedHtml;
   // with an API key: this row's own "Draft with" + tick + line (filled by renderRowDrafting)
   const si1Html = (iv.has_cv && JOB.prep.api_available) ? '<div data-dw-row="' + n + '"></div>'
     : ((iv.has_cv && JOB.disclosure.line) ? '<p class="si1">' + escapeHtml(si1Text(JOB.disclosure)) + '</p>' : '');
-  return '<li class="item" data-iv-row="' + n + '"><div class="top"><h3>' + escapeHtml(iv.date) + ' · ' + escapeHtml(iv.candidate) + '</h3>' +
+  // #2376: the current title read from the CV, next to the name (a suggestion; never edited here)
+  const titleHtml = iv.cv_title
+    ? ' <span class="iv-title" data-iv-title="' + n + '" title="' + escapeHtml(t("cd.title_from_cv")) + '">— ' + escapeHtml(iv.cv_title) + '</span>' : '';
+  return '<li class="item' + (iv.name === FOCUS_IV ? ' focus' : '') + '" data-iv-row="' + n + '"><div class="top"><h3>' + escapeHtml(iv.date) + ' · ' + escapeHtml(iv.candidate) + titleHtml + '</h3>' +
     '<span class="actions" style="margin:0">' + chipsHtml + '</span></div>' +
     '<p class="meta">' + escapeHtml(t("count.questions", { n: iv.questions })) + ' · ' + escapeHtml(iv.name) + '</p>' + reportsHtml + consentFormHtml + si1Html +
     '<div class="actions">' + cockpitHtml + cvPartHtml + '</div>' +
-    '<p class="status" data-iv-status="' + n + '" role="status"></p>' +
-    '<div data-cv-editor="' + n + '"></div>' + docsHtml +
+    '<p class="status" data-iv-status="' + n + '" role="status"></p>' + docsHtml +
+    '<div data-cv-editor="' + n + '"></div>' +
     '<details><summary>' + escapeHtml(t("iv.more")) + '</summary><div class="row" style="margin-top:8px">' +
     '<div class="field"><label for="t-' + n + '">' + escapeHtml(t("iv.tpl_label")) + '</label><input type="text" id="t-' + n + '" maxlength="80" placeholder="' + escapeHtml(t("tpl.name_ph")) + '"></div>' +
     '<div class="field" style="flex:0 0 auto"><button type="button" class="small" data-act="iv-template" data-iv="' + n + '">' + escapeHtml(t("tpl.save")) + '</button></div></div>' +
-    '<div class="actions"><button type="button" class="small danger" data-act="purge" data-iv="' + n + '">' + escapeHtml(t("iv.purge")) + '</button></div></details></li>';
+    '<div class="actions"><button type="button" class="small" data-act="rename" data-iv="' + n + '"' + (iv.served ? ' disabled' : '') + '>' + escapeHtml(t("iv.rename")) + '</button>' +
+    '<button type="button" class="small danger" data-act="purge" data-iv="' + n + '">' + escapeHtml(t("iv.purge")) + '</button></div></details></li>';
 }
 
+// one candidate document on an interview row: its stored file + Remove (confirm), or a picker.
+// A cover letter / summary can be replaced in place; a CV is removed first (its questions and the
+// title read from it belong to that CV).
 function docFieldHtml(iv, kind) {
   const id = escapeHtml("d-" + kind + "-" + iv.name);
-  return '<div class="field"><label for="' + id + '">' + escapeHtml(t(kind === "cover_letter" ? "pv.row_cover" : "pv.row_summary")) +
-    ' <span class="muted">' + escapeHtml(t(iv.docs[kind] ? "pv.doc_have" : "pv.doc_none")) + '</span></label>' +
-    '<input type="file" id="' + id + '" accept=".pdf,.docx,.md,.txt" data-act-file="doc" data-kind="' + escapeHtml(kind) +
-    '" data-iv="' + escapeHtml(iv.name) + '"' + (iv.served ? ' disabled' : '') + '></div>';
+  const file = (iv.doc_files || {})[kind] || "";
+  const k = escapeHtml(kind);
+  const off = iv.served ? ' disabled' : '';
+  const pickHtml = (file && kind === "cv") ? '' :
+    '<label class="file-btn" for="' + id + '">' + escapeHtml(t(file ? "cd.replace" : "cd.add")) +
+    '<input type="file" id="' + id + '" accept=".pdf,.docx,.md,.txt"' + (kind === "cv" ? ' data-act-file="cv"' : ' data-act-file="doc"') +
+    ' data-kind="' + k + '" data-iv="' + escapeHtml(iv.name) + '"' + off + '></label>';
+  return '<div class="slot' + (file ? ' set' : '') + '" data-row-doc="' + k + '"><strong>' + escapeHtml(t(SLOT_TITLES[kind])) + '</strong>' +
+    (file ? '<span class="slot-file">' + escapeHtml(file) + '</span>' : '<span class="muted">' + escapeHtml(t("cd.none_yet")) + '</span>') +
+    '<span class="slot-acts">' + pickHtml + (file
+      ? '<button type="button" class="small danger" data-act="doc-remove" data-kind="' + k + '" data-iv="' + escapeHtml(iv.name) + '"' + off +
+        ' aria-label="' + escapeHtml(t("cd.remove_aria", { doc: t(SLOT_TITLES[kind]), name: file })) + '">' + escapeHtml(t("doc.remove")) + '</button>'
+      : '') + '</span></div>';
 }
 
 function renderInterviews() {
   const host = document.getElementById("interviews");
+  // W6b: a re-render keeps what was typed into a row's consent form (the pre-fill is only a start)
+  const kept = {};
+  host.querySelectorAll("[data-iv-row]").forEach((li) => {
+    const by = li.querySelector('[data-c="by"]');
+    if (by) kept[li.dataset.ivRow] = { by: by.value, how: li.querySelector('[data-c="how"]').value,
+      agreed: li.querySelector('[data-c="agreed"]').checked };
+  });
   host.innerHTML = JOB.interviews.length ? JOB.interviews.map(ivHtml).join("")
     : '<li class="empty">' + escapeHtml(t("iv.none")) + '</li>';
+  Object.keys(kept).forEach((name) => {
+    const li = host.querySelector('[data-iv-row="' + CSS.escape(name) + '"]');
+    const by = li ? li.querySelector('[data-c="by"]') : null;
+    if (!by) return;
+    by.value = kept[name].by;
+    li.querySelector('[data-c="how"]').value = kept[name].how;
+    li.querySelector('[data-c="agreed"]').checked = kept[name].agreed;
+  });
   JOB.interviews.forEach((iv) => renderRowDrafting(iv.name));
   Object.keys(CV).forEach((name) => { if (JOB.interviews.some((iv) => iv.name === name)) renderCvEditor(name); else delete CV[name]; });
+  if (FOCUS_IV && !FOCUS_SCROLLED) {
+    const row = document.querySelector('[data-iv-row="' + CSS.escape(FOCUS_IV) + '"]');
+    if (row) { FOCUS_SCROLLED = true; row.scrollIntoView({ block: "start" }); }
+  }
 }
 
 function ivByName(name) { return JOB.interviews.find((iv) => iv.name === name); }
@@ -1517,14 +1987,31 @@ document.getElementById("interviews").addEventListener("change", async (ev) => {
   if (el.dataset.actFile !== "cv" || !el.files.length) return;
   const iv = ivByName(el.dataset.iv);
   const st = rowStatus(iv.name);
+  let r;
   try {
-    const r = await uploadFile(ivUrl(iv, "/cv"), el.files[0], JOB.max_upload_mb);
+    r = await uploadFile(ivUrl(iv, "/cv"), el.files[0], JOB.max_upload_mb);
     await loadJob();
     setStatus(rowStatus(iv.name), "ok", t("iv.cv_stored_n", { chars: t("count.chars", { n: r.doc.chars }) }));
   } catch (e) {
     setStatus(st, "err", errText(e));
     el.value = "";
+    return;
   }
+  // #2376: the rules found no name/title → the model fallback (this row's draft choice + tick)
+  if (r.profile && (r.profile.name || r.profile.title)) return;
+  try {
+    const f = await api("POST", ivUrl(iv, "/cv-profile"), dwChoice("iv:" + iv.name, true));
+    if (f.task) {
+      setStatus(rowStatus(iv.name), "busy", t("cd.asking_model"));
+      const tk = await pollProfile(f.task, null);
+      await loadJob();
+      const p = tk && tk.state === "done" && tk.result ? tk.result.profile : null;
+      setStatus(rowStatus(iv.name), p && p.title ? "ok" : "warn",
+        p && p.title ? t("cd.found_model", { what: p.title }) : t("cd.none_row"));
+    } else {
+      setStatus(rowStatus(iv.name), "warn", t(f.fallback === "busy" ? "cd.none_busy" : "cd.none_row"));
+    }
+  } catch (e) { setStatus(rowStatus(iv.name), "err", errText(e)); }
 });
 
 document.getElementById("interviews").addEventListener("click", async (ev) => {
@@ -1592,6 +2079,31 @@ document.getElementById("interviews").addEventListener("click", async (ev) => {
           list: r.left_out.map((q) => q.id + " “" + q.text + "”").join("; ") })
         : t("iv.tpl_none")));
     } catch (e) { setStatus(st, "err", errText(e)); }
+  } else if (act === "doc-remove") {   // #2375: confirm, then remove this one document
+    const kind = b.dataset.kind;
+    const doc = t(SLOT_TITLES[kind]);
+    const file = (iv.doc_files || {})[kind] || "";
+    if (!(await confirmDialog(t("cd.remove_title", { doc: doc }), t(kind === "cv" ? "cd.remove_cv_body" : "cd.remove_body"),
+      t("doc.remove_confirm"), iv.path + "/docs/" + file))) return;
+    try {
+      await api("DELETE", ivUrl(iv, "/docs/" + encodeURIComponent(kind)));
+      await loadJob();
+      setStatus(rowStatus(iv.name), "ok", t("cd.removed", { doc: doc }));
+      const again = document.querySelector('[data-iv-row="' + CSS.escape(iv.name) + '"] [data-row-doc="' + CSS.escape(kind) + '"] input[type="file"]');
+      if (again) again.focus();
+    } catch (e) { setStatus(rowStatus(iv.name), "err", errText(e)); }
+  } else if (act === "rename") {   // W6a (#2371): display name + folder; consent untouched (D18)
+    try {
+      const r = await renameInterview(SLUG, iv);
+      if (!r) return;
+      if (CV[iv.name]) { CV[r.name] = CV[iv.name]; delete CV[iv.name]; }
+      if (FOCUS_IV === iv.name) {
+        FOCUS_IV = r.name;
+        window.history.replaceState(null, "", "?iv=" + encodeURIComponent(r.name));
+      }
+      await loadJob();
+      setStatus(rowStatus(r.name), "ok", t("rn.done", { name: r.interview.candidate, folder: r.name }));
+    } catch (e) { setStatus(st, "err", errText(e)); }
   } else if (act === "purge") {
     const ok = await confirmDialog(t("iv.purge_title"), t("iv.purge_body"), t("iv.purge_confirm"), iv.path);
     if (!ok) return;
@@ -1618,7 +2130,7 @@ async function openCvEditor(name) {
         r.languages.forEach((l) => { text[l] = (q.text && q.text[l]) || ""; });
         return { uid: uid(), id: q.id, text: text, intent: q.intent || "", signals: (q.expected_signals || []).join("\n"),
           requirement_ids: (q.requirement_ids || []).slice(), assesses_language: !!q.assesses_language,
-          ask_language: q.ask_language || "" };
+          ask_language: q.ask_language || "", kind: kindOf(q) };
       }),
     };
     renderCvEditor(name);
@@ -1631,7 +2143,7 @@ function cvQuestionHtml(st, q) {
   const u = escapeHtml(q.uid);
   const quote = st.quotes[q.id] || "";
   const flagged = st.ungrounded.includes(q.id);
-  return '<li class="q cv" data-uid="' + u + '"><div class="q-top"><span class="idtag">' + escapeHtml(q.id) + '</span>' +
+  return '<li class="q cv" data-uid="' + u + '"><div class="q-top"><span class="idtag">' + escapeHtml(q.id) + '</span>' + kindChipHtml(q) +
     '<span class="chip info">' + escapeHtml(t("cv.chip")) + '</span>' + (flagged ? '<span class="chip warn">' + escapeHtml(t("cv.flag")) + '</span>' : '') +
     '<button type="button" class="small danger" data-cv-act="remove" data-uid="' + u + '">' + escapeHtml(t("common.remove")) + '</button></div>' +
     (quote ? '<p class="meta">' + escapeHtml(t("cv.probes", { quote: quote })) + '</p>' : '') +
@@ -1640,7 +2152,8 @@ function cvQuestionHtml(st, q) {
       '<div class="field"><label for="cvf-' + u + '-' + escapeHtml(l) + '">' + escapeHtml(t("q.wording", { lang: langLabel(l) })) + '</label>' +
       '<textarea rows="2" id="cvf-' + u + '-' + escapeHtml(l) + '" data-uid="' + u + '" data-cv-field="wording" data-lang="' + escapeHtml(l) + '">' +
       escapeHtml(q.text[l]) + '</textarea></div>').join("") + '</div>' +
-    askSelectHtml("cvf-" + q.uid + "-ask", 'data-uid="' + u + '" data-cv-field="ask"', q, st.langs, st.assess) +
+    '<div class="row q-selects">' + kindSelectHtml("cvf-" + q.uid + "-kind", 'data-uid="' + u + '" data-cv-field="kind"', q) +
+    askSelectHtml("cvf-" + q.uid + "-ask", 'data-uid="' + u + '" data-cv-field="ask"', q, st.langs, st.assess) + '</div>' +
     '<div class="grid two"><div class="field"><label for="cvf-' + u + '-intent">' + escapeHtml(t("cv.intent")) + '</label><input type="text" id="cvf-' + u + '-intent" data-uid="' + u + '" data-cv-field="intent" value="' + escapeHtml(q.intent) + '"></div>' +
     '<div class="field"><label for="cvf-' + u + '-signals">' + escapeHtml(t("q.signals")) + '</label><textarea rows="2" id="cvf-' + u + '-signals" data-uid="' + u + '" data-cv-field="signals">' + escapeHtml(q.signals) + '</textarea></div></div>' +
     (st.requirements.length ? '<fieldset><legend>' + escapeHtml(t("q.probes")) + '</legend><div class="links">' + st.requirements.map((r) =>
@@ -1680,11 +2193,17 @@ document.getElementById("interviews").addEventListener("input", (ev) => {
 });
 document.getElementById("interviews").addEventListener("change", (ev) => {
   const el = ev.target;
-  if (el.dataset.cvField !== "link" && el.dataset.cvField !== "ask") return;
+  if (!["link", "ask", "kind"].includes(el.dataset.cvField)) return;
   const h = cvStateOf(el);
   const q = h && h.st.qs.find((x) => x.uid === el.dataset.uid);
   if (!q) return;
   if (el.dataset.cvField === "ask") { q.ask_language = el.value; return; }
+  if (el.dataset.cvField === "kind") {   // #2373
+    q.kind = el.value;
+    const chip = el.closest("li.q").querySelector(".q-top .chip.kind");
+    if (chip) chip.outerHTML = kindChipHtml(q);
+    return;
+  }
   q.requirement_ids = q.requirement_ids.filter((x) => x !== el.dataset.rid);
   if (el.checked) q.requirement_ids.push(el.dataset.rid);
 });
@@ -1719,7 +2238,7 @@ document.getElementById("interviews").addEventListener("click", async (ev) => {
           id: q.id, text: Object.assign({}, q.text), intent: q.intent,
           expected_signals: q.signals.split("\n").map((x) => x.trim()).filter(Boolean),
           requirement_ids: q.requirement_ids.slice(), assesses_language: q.assesses_language,
-          ask_language: q.ask_language,
+          ask_language: q.ask_language, kind: q.kind,
         })),
       });
       delete CV[name];
@@ -1751,6 +2270,7 @@ window.scI18n.onChange(() => {
   renderInfo();
   renderPrep();
   renderPrepForm();
+  renderSlots();
   renderInterviews();
   if (ED) { labelEditor(); renderEditor(); }
 });

@@ -5,10 +5,12 @@ from __future__ import annotations
 import pytest
 
 from recruiter_copilot.matcher import (
+    HIGH_SCORE_GATE_PASS,
     QuestionIndex,
     content_tokens,
     looks_like_question,
     parse_llm_answer,
+    passes_gate,
     propose_all,
     propose_for_line,
     propose_lexical,
@@ -76,6 +78,87 @@ def test_a_question_mark_anywhere_is_enough() -> None:
 
 def test_sentences_splits_on_terminators() -> None:
     assert sentences("A. B? C! ") == ["A", "B", "C"]
+
+
+# ── #2377: polite Polish imperatives and the high-score pass ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Proszę opisać ostatni projekt produkcyjny w Pythonie",
+        "Dobrze, w takim razie proszę podać przykład takiej sytuacji",
+        "Poproszę o przykład wdrożenia",
+        "Prosiłbym opowiedzieć o tym projekcie",
+        "Prosiłabym przedstawić ten proces",
+        "Chciałbym zapytać o testy tego rozwiązania",
+        "Chciałabym zapytać o pracę zespołową",
+        "PROSZĘ OPISAĆ ten system",
+    ],
+)
+def test_polite_polish_openers_pass_the_gate(text: str) -> None:
+    """Field test 12-01 (F1): three formal-register asks never reached scoring."""
+    assert looks_like_question(text)
+
+
+def test_chcialbym_alone_is_not_an_ask() -> None:
+    """Only the pair 'chciałbym zapytać' opens a question; thanks and statements stay out."""
+    assert not looks_like_question("Chciałbym podziękować za rozmowę.")
+    assert not looks_like_question("Chciałabym dodać jeszcze jedną rzecz.")
+
+
+def test_a_polite_opener_past_the_opener_window_does_not_pass() -> None:
+    assert not looks_like_question("To było bardzo ciekawe i dobrze to brzmi, proszę.")
+
+
+def test_high_score_passes_the_gate_without_an_interrogative() -> None:
+    assert passes_gate("Ostatni projekt produkcyjny w Pythonie", HIGH_SCORE_GATE_PASS)
+    assert not passes_gate("Ostatni projekt produkcyjny w Pythonie", HIGH_SCORE_GATE_PASS - 0.01)
+    assert HIGH_SCORE_GATE_PASS == 0.85
+
+
+def test_lexical_route_proposes_a_near_verbatim_line_without_an_opener() -> None:
+    """An imperative the gate does not know still reaches the bank when it is ~word for word."""
+    index = QuestionIndex.build(_bank())
+    line = _line("Teraz o ostatnim projekcie produkcyjnym w Pythonie.")
+    assert not looks_like_question(line.text)
+    proposal = propose_lexical(line, 0, index, 0.45)
+    assert proposal is not None and proposal.question_id == "q1"
+    assert proposal.confidence >= HIGH_SCORE_GATE_PASS
+
+
+def test_lexical_route_still_rejects_a_mid_score_statement() -> None:
+    index = QuestionIndex.build(_bank())
+    line = _line("Projekt w Pythonie był ciekawy, rozumiem.")
+    best = index.score(line.text, "pl")[0][1]
+    assert 0.0 < best < HIGH_SCORE_GATE_PASS
+    assert propose_lexical(line, 0, index, 0.0) is None
+
+
+def test_polite_ask_is_proposed_by_the_lexical_route() -> None:
+    index = QuestionIndex.build(_bank())
+    line = _line(
+        "Proszę opowiedzieć nam teraz krótko, "
+        "jak przebiegał ten ostatni produkcyjny projekt w Pythonie"
+    )
+    proposal = propose_lexical(line, 0, index, 0.45)
+    assert proposal is not None and proposal.question_id == "q1"
+
+
+def test_llm_route_gate_also_takes_the_high_score_pass() -> None:
+    class Chat:
+        calls = 0
+
+        def complete(self, prompt: str, system: str | None = None, max_tokens: int | None = None):
+            Chat.calls += 1
+            return type("R", (), {"text": "q1"})()
+
+    index = QuestionIndex.build(_bank())
+    near = _line("Teraz o ostatnim projekcie produkcyjnym w Pythonie.")
+    assert propose_for_line(near, 0, index, "llm", 0.45, chat=Chat()) is not None
+    statement = _line("Rozumiem, dziękuję za odpowiedź.")
+    assert propose_for_line(statement, 1, index, "llm", 0.45, chat=Chat()) is None
+    assert Chat.calls == 1
 
 
 # ── regression: per-language variants, not one blended bag ────────────────────────────────

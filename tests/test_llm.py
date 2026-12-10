@@ -89,7 +89,8 @@ def test_local_provider_flags_a_cut_prompt_and_names_the_context_signal(
     monkeypatch, caplog
 ) -> None:
     _fake_chat_openai(monkeypatch, input_tokens=4096)
-    provider = OllamaProvider(Settings())  # OLLAMA_CONTEXT_TOKENS default: 4096 (measured load)
+    # the stock qwen3:14b window (#2014's measured load); the #2381 default is 16384
+    provider = OllamaProvider(Settings(ollama_context_tokens=4096))
     with caplog.at_level("WARNING", logger="recruiter_copilot.llm"):
         reply = provider.complete("x" * int(4096 * 3.4))
     assert reply.context_window == 4096
@@ -320,7 +321,9 @@ def _prep_send(api: bool, **changes: object):
     from recruiter_copilot.llm import build_prep_chat_provider
 
     def send(provider: object) -> None:
-        settings = dataclasses.replace(provider.settings, **changes)  # type: ignore[attr-defined]
+        # W3b: a cloud prep run needs mix / cloud mode (a key alone never drafts in the cloud)
+        mode = {"mode": "mix"} if api else {}
+        settings = dataclasses.replace(provider.settings, **mode, **changes)  # type: ignore[attr-defined]
         chat = build_prep_chat_provider(settings, use_api=api)
         chat.complete("PROMPT", system="SYSTEM", max_tokens=900)
 

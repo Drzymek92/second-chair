@@ -103,6 +103,30 @@ def si1_lines(provider: str) -> dict[str, str]:
     }
 
 
+def feature_label(name: str, lang: str) -> str:
+    """A run-mode table row's name (``feature.<name>`` in the catalogues; W3b)."""
+    return text(f"feature.{name}", lang)
+
+
+def si1_route_lines(settings: Any) -> dict[str, str]:
+    """W3b SI1 line, both languages: names EXACTLY the features that run in the cloud and where
+    each goes (provider + model); ``""`` per language when every feature in use is local."""
+    from .config import cloud_features, route_for  # noqa: PLC0415 — config imports nothing here
+
+    names = cloud_features(settings)
+    if not names:
+        return {lang: "" for lang in UI_LANGS}
+    out: dict[str, str] = {}
+    for lang in UI_LANGS:
+        items = ", ".join(
+            f"{feature_label(n, lang)} → {r.provider} ({r.model})"
+            for n in names
+            for r in [route_for(settings, n)]
+        )
+        out[lang] = text("si1.cloud_line", lang).format(items=items)
+    return out
+
+
 # ── English server message → Polish ─────────────────────────────────────────────────────────
 # Each entry: a full-match pattern of the English message and the Polish template (``{name}`` =
 # a named group) or a function of the match. Order matters only where patterns overlap.
@@ -119,17 +143,27 @@ _FIELDS_PL = {
     "n_cv": "pytania z CV",
     "n": "liczba pytań",
     "text": "tekst",
+    # #2372: the Settings page's fields
+    "interviewer_name": "imię i nazwisko prowadzącego",
+    "default_languages": "domyślne języki rozmowy",
+    "keep_audio": "zachowuj nagranie",
+    # W4b (#2374)
+    "pl_register": "forma zwracania się",
+    "pl_review": "przegląd polskich sformułowań",
 }
 _WHAT_PL = {
     "record consent": "zapisz zgodę",
     "accept": "przyjmij pytania",
     "replace a document": "zastąp dokument",
+    "remove a document": "usuń dokument",  # #2375
     "refresh the info pack": "odśwież pakiet informacji",
+    "rename": "zmień nazwę",  # W6a (#2371)
 }
 _KIND_PL = {
     "generate": "szkic",
     "tailor": "dopasowanie do CV",
     "prepare": "przygotowanie rozmowy",
+    "profile": "odczyt imienia i stanowiska z CV",  # #2376
 }
 _STATE_PL = {
     "pending": "oczekujące",
@@ -141,6 +175,21 @@ _STATE_PL = {
 
 def _field(m: re.Match[str]) -> str:
     return _FIELDS_PL.get(m["key"], m["key"])
+
+
+# W4b (#2374): the Polish-wording problems a draft note names (prep.PL_PROBLEM_NAMES)
+_PL_PROBLEMS_PL = {
+    "the informal 'ty' form": "forma „ty”",
+    "Pan/Pani in the informal register": "Pan/Pani w formie nieformalnej",
+    "a slash form": "forma z ukośnikiem",
+    "a gendered past form": "czas przeszły z rodzajem",
+}
+
+
+def _pl_problems(listed: str) -> str:
+    for en, pl in _PL_PROBLEMS_PL.items():
+        listed = listed.replace(f"({en})", f"({pl})")
+    return listed
 
 
 def _moved(m: re.Match[str]) -> str:
@@ -185,6 +234,21 @@ _RULES: list[_Rule] = [
         (
             r"(?P<key>\w+) must be between (?P<lo>-?\d+) and (?P<hi>-?\d+)",
             lambda m: f"pole „{_field(m)}” musi mieścić się między {m['lo']} a {m['hi']}",
+        ),
+        # #2373: the question-type mix of the generate / prepare forms
+        (
+            r"kind_ratio must give a share for each of .+",
+            "proporcje rodzajów pytań muszą podać udział każdego rodzaju: "
+            "doświadczenie, techniczne, wiedza, postawa",
+        ),
+        (
+            r"kind_ratio\.(?P<k>\w+) must be a whole number from 0 to 100",
+            lambda m: f"udział „{text('qkind.' + m['k'], 'pl').lower()}” musi być liczbą "
+            "całkowitą od 0 do 100",
+        ),
+        (
+            r"kind_ratio must add up to 100, got (?P<n>-?\d+)",
+            "udziały rodzajów pytań muszą dać razem 100 (teraz {n})",
         ),
         (r"consent must be an object", "zgoda musi być obiektem"),
         (
@@ -250,6 +314,34 @@ _RULES: list[_Rule] = [
         (
             r"this interview already has a CV \(docs/cv\.\*\) — purge and recreate",
             "ta rozmowa ma już CV (docs/cv.*) — usuń ją i utwórz ponownie",
+        ),
+        # ── #2375 / #2376: removing documents, the name/title read from the CV ──
+        (
+            r"this interview already has a CV \(docs/cv\.\*\) — remove it first",
+            "ta rozmowa ma już CV (docs/cv.*) — najpierw je usuń",
+        ),
+        (
+            r"no offer document (?P<x>.+) in this job",
+            "w tym stanowisku nie ma dokumentu oferty {x}",
+        ),
+        (r"this interview has no CV", "ta rozmowa nie ma CV"),
+        (r"this interview has no cover letter", "ta rozmowa nie ma listu motywacyjnego"),
+        (
+            r"this interview has no previous summary",
+            "ta rozmowa nie ma podsumowania poprzedniej rozmowy",
+        ),
+        (r"cv_hint must be an object", "cv_hint musi być obiektem"),
+        # ── G15: the analyser / prep model is not in Ollama (config.model_missing_hint) ──
+        # (the head — the error the hint was added to — is localised on its own when known)
+        (
+            r"(?P<head>.+) — the model (?P<m>\S+) is not installed — build it once: (?P<cmd>.+)",
+            lambda m: f"{localize(m['head'], 'pl')} — model {m['m']} nie jest zainstalowany — "
+            f"zbuduj go raz: {m['cmd']}",
+        ),
+        (
+            r"(?P<head>.+) — the model (?P<m>\S+) is not installed — pull it: (?P<cmd>.+)",
+            lambda m: f"{localize(m['head'], 'pl')} — model {m['m']} nie jest zainstalowany — "
+            f"pobierz go: {m['cmd']}",
         ),
         (
             r"tick 'candidate agreed' — only the candidate's yes completes consent",
@@ -374,6 +466,12 @@ _RULES: list[_Rule] = [
         (r"invalid session id (?P<x>.+)", "nieprawidłowy identyfikator sesji {x}"),
         (r"invalid interview name (?P<x>.+)", "nieprawidłowa nazwa rozmowy {x}"),
         (r"no interview (?P<x>.+) in job (?P<j>.+)", "nie ma rozmowy {x} w stanowisku {j}"),
+        # W6a (#2371): rename an interview
+        (r"(?P<x>.+) is not an interview folder", "{x} nie jest folderem rozmowy"),
+        (
+            r"an interview folder (?P<x>.+) already exists in this job — pick another name",
+            "folder rozmowy {x} już istnieje w tym stanowisku — wybierz inne imię i nazwisko",
+        ),
         (
             r"(?P<x>.+) is a symlink — purge the real folder",
             "{x} to dowiązanie symboliczne — usuń prawdziwy folder",
@@ -409,10 +507,195 @@ _RULES: list[_Rule] = [
             "send_candidate_docs musi mieć wartość true lub false",
         ),
         (
-            r"drafting with the API needs OPENAI_API_KEY or ANTHROPIC_API_KEY in the server's "
-            r"environment — draft with the local model, or restart the workspace with a key set",
-            "szkic przez API wymaga OPENAI_API_KEY lub ANTHROPIC_API_KEY w środowisku serwera — "
-            "przygotuj szkic na modelu lokalnym albo uruchom obszar roboczy ponownie z kluczem",
+            r"drafting with the API needs an API key — add one on the Settings page \(or "
+            r"OPENAI_API_KEY / ANTHROPIC_API_KEY in the environment\), or draft with the local "
+            r"model",
+            "szkic przez API wymaga klucza API — dodaj go na stronie Ustawienia (albo "
+            "OPENAI_API_KEY / ANTHROPIC_API_KEY w środowisku) albo przygotuj szkic na modelu "
+            "lokalnym",
+        ),
+        # ── #2372: the Settings page ──
+        (
+            r"settings changes are accepted only from the Settings page itself \(D14\)",
+            "zmiany ustawień są przyjmowane tylko ze strony Ustawienia (D14)",
+        ),
+        (
+            r"the config folder is inside the workspace — set SECOND_CHAIR_CONFIG_DIR to a folder "
+            r"outside it \(D18: keys and settings never sit with candidate data\)",
+            "folder konfiguracji leży w obszarze roboczym — ustaw SECOND_CHAIR_CONFIG_DIR na "
+            "folder poza nim (D18: klucze i ustawienia nigdy nie leżą obok danych kandydatów)",
+        ),
+        (
+            r"unknown settings section — use fields and keys",
+            "nieznana sekcja ustawień — użyj fields i keys",
+        ),
+        # ── W3b: run modes + per-feature routes (#2383 / #2370) ──
+        (
+            r"unknown settings section — use fields, keys and runs",
+            "nieznana sekcja ustawień — użyj fields, keys i runs",
+        ),
+        (
+            r"local-only mode: nothing leaves this machine — choose mix or cloud on the Settings "
+            r"page to draft with a cloud model, or draft with the local model",
+            "tryb „Tylko lokalnie”: nic nie opuszcza tego komputera — wybierz tryb mieszany albo "
+            "chmurę na stronie Ustawienia, aby pisać szkic modelem w chmurze, albo użyj modelu "
+            "lokalnego",
+        ),
+        (
+            r"local-only mode: nothing leaves this machine — choose mix or cloud on the Settings "
+            r"page to draft with a cloud model",
+            "tryb „Tylko lokalnie”: nic nie opuszcza tego komputera — wybierz tryb mieszany albo "
+            "chmurę na stronie Ustawienia, aby pisać szkic modelem w chmurze",
+        ),
+        (
+            r"drafting with the API needs an API key \(OPENAI_API_KEY / ANTHROPIC_API_KEY, or one "
+            r"on the Settings page\)",
+            "szkic przez API wymaga klucza API (OPENAI_API_KEY / ANTHROPIC_API_KEY albo klucz na "
+            "stronie Ustawienia)",
+        ),
+        (
+            r"runs must be an object with mode and features",
+            "runs musi być obiektem z mode i features",
+        ),
+        (r"mode must be local, mix or cloud", "tryb musi mieć wartość local, mix albo cloud"),
+        (
+            r"runs features must be an object \(feature → backend, model\)",
+            "features w runs musi być obiektem (funkcja → backend, model)",
+        ),
+        (
+            r"unknown feature row — use prep, analysis, matcher_llm, stt_live or stt_posthoc "
+            r"with backend and model",
+            "nieznany wiersz funkcji — użyj prep, analysis, matcher_llm, stt_live albo "
+            "stt_posthoc z backend i model",
+        ),
+        (
+            r"(?P<f>\w+): backend must be local or cloud",
+            "{f}: miejsce działania musi mieć wartość local albo cloud",
+        ),
+        (
+            r"(?P<f>\w+): choose a faster-whisper size from the list \(never distil-\*\)",
+            "{f}: wybierz rozmiar faster-whisper z listy (nigdy distil-*)",
+        ),
+        (r"(?P<f>\w+): the model (?P<e>.+)", "{f}: niepoprawna nazwa modelu ({e})"),
+        (
+            r"the run mode is set by the environment — change it there",
+            "tryb pracy jest ustawiony w środowisku — zmień go tam",
+        ),
+        (
+            r"the run mode is set on the command line — change it there",
+            "tryb pracy jest ustawiony w wierszu poleceń — zmień go tam",
+        ),
+        (
+            r"where (?P<f>\w+) runs is set by the environment — change it there",
+            "miejsce działania „{f}” jest ustawione w środowisku — zmień je tam",
+        ),
+        (
+            r"where (?P<f>\w+) runs is set on the command line — change it there",
+            "miejsce działania „{f}” jest ustawione w wierszu poleceń — zmień je tam",
+        ),
+        (
+            r"the (?P<f>\w+) model is set by the environment — change it there",
+            "model „{f}” jest ustawiony w środowisku — zmień go tam",
+        ),
+        (
+            r"the (?P<f>\w+) model is set on the command line — change it there",
+            "model „{f}” jest ustawiony w wierszu poleceń — zmień go tam",
+        ),
+        (
+            r"(?P<f>\w+) is set to run in the cloud, but cloud transcription needs an "
+            r"OpenAI-compatible key \(OPENAI_API_KEY, or one on the Settings page\) — Anthropic "
+            r"has no transcription endpoint\. Add an OpenAI key, or run (?P=f) locally",
+            "„{f}” ma działać w chmurze, ale transkrypcja w chmurze wymaga klucza zgodnego z "
+            "OpenAI (OPENAI_API_KEY albo klucz na stronie Ustawienia) — Anthropic nie ma usługi "
+            "transkrypcji. Dodaj klucz OpenAI albo uruchom „{f}” lokalnie",
+        ),
+        (
+            r"(?P<f>\w+) is set to run in the cloud, but cloud transcription needs an "
+            r"OpenAI-compatible key \(OPENAI_API_KEY, or one on the Settings page\)\. Add one, or "
+            r"run (?P=f) locally",
+            "„{f}” ma działać w chmurze, ale transkrypcja w chmurze wymaga klucza zgodnego z "
+            "OpenAI (OPENAI_API_KEY albo klucz na stronie Ustawienia). Dodaj go albo uruchom "
+            "„{f}” lokalnie",
+        ),
+        (
+            r"(?P<f>\w+) is set to run in the cloud on (?P<p>\S+), but no (?P=p) key is held "
+            r"\((?P<v>\w+), or one on the Settings page\)\. Add one, or run (?P=f) locally",
+            "„{f}” ma działać w chmurze u {p}, ale nie ma klucza {p} ({v} albo klucz na stronie "
+            "Ustawienia). Dodaj go albo uruchom „{f}” lokalnie",
+        ),
+        (
+            r"could not write to the config folder \((?P<e>.*)\)",
+            "nie udało się zapisać w folderze konfiguracji ({e})",
+        ),
+        (
+            r"unknown key provider — use anthropic or openai",
+            "nieznany dostawca klucza — użyj anthropic albo openai",
+        ),
+        (
+            r"the (?P<p>\S+) key is set by the environment \((?P<v>\S+)\) — it wins over the page; "
+            r"change it there",
+            "klucz {p} jest ustawiony w środowisku ({v}) — ma pierwszeństwo przed stroną; zmień go "
+            "tam",
+        ),
+        (r"fields must be an object", "fields musi być obiektem"),
+        (
+            r"unknown settings field — use interviewer_name, default_languages or keep_audio",
+            "nieznane pole ustawień — użyj interviewer_name, default_languages albo keep_audio",
+        ),
+        (
+            r"unknown settings field — use interviewer_name, default_languages, keep_audio, "
+            r"pl_register or pl_review",
+            "nieznane pole ustawień — użyj interviewer_name, default_languages, keep_audio, "
+            "pl_register albo pl_review",
+        ),
+        (
+            r"pl_register must be formal or informal",
+            "„forma zwracania się” musi być formalna albo nieformalna",
+        ),
+        (
+            r"pl_review must be true or false",
+            "„przegląd polskich sformułowań” musi być zaznaczony albo nie",
+        ),
+        (
+            r"(?P<key>\w+) is set by the environment — change it there",
+            lambda m: f"pole „{_field(m)}” jest ustawione w środowisku — zmień je tam",
+        ),
+        (
+            r"(?P<key>\w+) is set on the command line — change it there",
+            lambda m: f"pole „{_field(m)}” jest ustawione w wierszu poleceń — zmień je tam",
+        ),
+        (
+            r"interviewer_name has control characters",
+            "pole „imię i nazwisko prowadzącego” zawiera znaki sterujące",
+        ),
+        (
+            r"keep_audio must be true or false",
+            "„zachowuj nagranie” musi być zaznaczone albo nie",
+        ),
+        (
+            r"default_languages must be an object \(primary, secondary, assess_language\)",
+            "default_languages musi być obiektem (primary, secondary, assess_language)",
+        ),
+        (
+            r"language (?P<x>.+): choose one from the list",
+            "język {x}: wybierz jeden z listy",
+        ),
+        (r"keys must be an object", "keys musi być obiektem"),
+        (
+            r"each key entry must be an object \(value, remember\)",
+            "każdy wpis klucza musi być obiektem (value, remember)",
+        ),
+        (r"the (?P<p>\S+) key must be text", "klucz {p} musi być tekstem"),
+        (r"remember must be true or false", "„zapamiętaj” musi być zaznaczone albo nie"),
+        (
+            r"the (?P<p>\S+) key does not look like an API key — paste it whole: 8 to 512 "
+            r"characters, no spaces or line breaks",
+            "klucz {p} nie wygląda na klucz API — wklej go w całości: od 8 do 512 znaków, bez "
+            "spacji i podziałów wiersza",
+        ),
+        (
+            r"there is no (?P<p>\S+) key to remember — paste it first",
+            "nie ma klucza {p} do zapamiętania — najpierw go wklej",
         ),
         (
             r"the CV questions are drafted on this machine because the CV was not ticked to go to "
@@ -463,6 +746,36 @@ _RULES: list[_Rule] = [
             r"Linked (?P<x>.+) \(the question names it\) — change the link if it is wrong",
             "Powiązano {x} (pytanie je wymienia) — zmień powiązanie, jeśli jest błędne",
         ),
+        # ── W4b (#2374): placed in code, the PL review pass, the term list ──
+        (
+            r"Placed (?P<q>\S+) in '(?P<s>.+)' \(the model left it out of the plan\) — check "
+            r"that the section fits",
+            lambda m: f"Umieszczono {m['q']} w sekcji „{section_name(m['s'], 'pl')}” (model "
+            "pominął je w planie) — sprawdź, czy sekcja pasuje",
+        ),
+        (
+            r"Polish review not applied: the review call failed — the Polish wording is the "
+            r"unreviewed draft, check it before you accept",
+            "Nie zastosowano przeglądu polskich sformułowań: wywołanie modelu się nie powiodło — "
+            "polskie brzmienie pochodzi z nieprzejrzanego szkicu, sprawdź je przed przyjęciem",
+        ),
+        (
+            r"Polish review not applied: the reply did not keep the same questions, count and "
+            r"types — the Polish wording is the unreviewed draft, check it before you accept",
+            "Nie zastosowano przeglądu polskich sformułowań: odpowiedź nie zachowała tych samych "
+            "pytań, ich liczby i typów — polskie brzmienie pochodzi z nieprzejrzanego szkicu, "
+            "sprawdź je przed przyjęciem",
+        ),
+        (
+            r"Polish wording with a term to replace: (?P<x>.+) — edit the Polish wording",
+            "Polskie brzmienie z określeniem do zmiany: {x} — popraw polskie brzmienie",
+        ),
+        (
+            r"Polish wording to check: (?P<x>.+) — edit the Polish wording",
+            lambda m: "Polskie brzmienie do sprawdzenia: "
+            + _pl_problems(m["x"])
+            + " — popraw polskie brzmienie",
+        ),
         # older wording, still in drafts saved before #2048 (Polish form kept)
         (
             r"'language check' holds question\(s\) that do not assess language: (?P<x>.+)",
@@ -500,6 +813,10 @@ _RULES: list[_Rule] = [
         ),
         (r"no replay prepared", "nie przygotowano odtwarzania"),
         (r"a replay is already running", "odtwarzanie już trwa"),
+        (
+            r"no asked question is waiting for a saved answer",
+            "żadne zadane pytanie nie czeka na zapisanie odpowiedzi",
+        ),
         (
             r"stopped after (?P<a>\d+) of (?P<b>\d+) events \((?P<e>.*)\)",
             "zatrzymano po {a} z {b} zdarzeń ({e})",

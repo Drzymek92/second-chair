@@ -2,7 +2,9 @@
 #
 #   mkdir -p workspace                                   # host folder for jobs/ + interviews (D28)
 #   docker compose up -d --build
-#   docker compose exec ollama ollama pull qwen3:14b     # the analyser model (D23), once per volume
+#   docker compose exec ollama ollama pull qwen3:14b     # the analyser's base model, once per volume
+#   docker compose exec ollama ollama create qwen3-16k:14b -f /modelfiles/qwen3-16k.Modelfile
+#                                                        # the analyser (D23, 16k window baked in)
 #   open http://127.0.0.1:8765/                          # workspace home
 #   docker compose down                                  # one SIGTERM = serve's clean stop
 #
@@ -26,8 +28,10 @@ services:
     command: ["serve"]
     environment:
       OLLAMA_BASE_URL: http://ollama:11434/v1
-      # D23 default; for a CPU-only smoke test use a small model, e.g. OLLAMA_MODEL=llama3.2:3b.
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+      # D23 default (#2381: qwen3:14b with num_ctx 16384 baked in — built from
+      # docker/ollama/qwen3-16k.Modelfile, see the header); for a CPU-only smoke test use a small
+      # model, e.g. OLLAMA_MODEL=llama3.2:3b.
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3-16k:14b}
       # CPU decode: "small" (multilingual) keeps a CPU seat usable; compose.gpu.yaml uses
       # large-v3-turbo on CUDA. Never a distil-* model for a bilingual session (config.py).
       STT_MODEL: ${STT_MODEL:-small}
@@ -66,6 +70,11 @@ services:
     # No `ports:` on purpose (D14 amendment): internal network only.
     volumes:
       - ollama-models:/root/.ollama
+      # G15: the repo's Modelfiles, read-only — `ollama create … -f /modelfiles/<name>.Modelfile`
+      - type: bind
+        source: ./docker/ollama
+        target: /modelfiles
+        read_only: true
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 5s

@@ -192,7 +192,18 @@ INTERROGATIVES = frozenset("""
     tell describe explain walk give share
     co jak dlaczego kiedy gdzie który która które kto czy jaki jaka jakie jaką jakim
     opowiedz powiedz opisz wyjaśnij podaj przedstaw
+    proszę poproszę prosiłbym prosiłabym
     """.split())
+# #2377 (field test 12-01, F1): the formal register asks with a polite imperative — "Proszę opisać
+# …", "Prosiłbym podać …" — and those three asks never reached scoring. The single words are in
+# INTERROGATIVES above; "chciałbym" alone also opens thanks and statements ("Chciałbym podziękować"),
+# so it counts only as the pair "chciałbym/chciałabym zapytać". Normalised like ``normalize``.
+POLITE_OPENER_PAIRS = frozenset({("chciałbym", "zapytać"), ("chciałabym", "zapytać")})
+
+# #2377: a line that scores at least this against ONE bank question passes the gate even without
+# an interrogative — 0.85 is far above the 0.45 proposal threshold, and on the 12-01 call every
+# gate-rejected real ask scored 0.90–1.02; the matcher_hard fixture's P/R did not move with it.
+HIGH_SCORE_GATE_PASS = 0.85
 
 _SENTENCE = re.compile(r"[.?!…]+")
 
@@ -219,11 +230,24 @@ def looks_like_question(text: str) -> bool:
     """
     if "?" in (text or ""):
         return True
-    return any(
-        w in INTERROGATIVES
-        for sentence in sentences(text)
-        for w in normalize(sentence)[:QUESTION_OPENER_WORDS]
-    )
+    for sentence in sentences(text):
+        words = normalize(sentence)[:QUESTION_OPENER_WORDS]
+        if any(w in INTERROGATIVES for w in words):
+            return True
+        if any(pair in POLITE_OPENER_PAIRS for pair in zip(words, words[1:])):
+            return True
+    return False
+
+
+def passes_gate(text: str, best_score: float) -> bool:
+    """The matcher's gate (#2377): an interrogative sentence, or a very high bank score.
+
+    The score pass exists for asks the syntactic gate cannot read — an imperative it does not
+    know, an STT-mangled opener — when the line is nonetheless almost word for word a bank
+    question. The D26 info pack keeps the text-only ``looks_like_question``: a candidate's
+    statement can score high against a pack section without asking anything.
+    """
+    return looks_like_question(text) or best_score >= HIGH_SCORE_GATE_PASS
 
 
 def propose_lexical(
@@ -234,9 +258,11 @@ def propose_lexical(
     open_only: bool = True,
 ) -> Proposal | None:
     """Route 1: IDF cosine. Deterministic, no model."""
-    if line.speaker is Speaker.CANDIDATE or not looks_like_question(line.text):
+    if line.speaker is Speaker.CANDIDATE:
         return None
     scored = index.score(line.text, line.lang or "")
+    if not passes_gate(line.text, scored[0][1] if scored else 0.0):
+        return None
     if open_only:
         states = {q.id: q.state for q in index.questions}
         scored = [
@@ -312,8 +338,12 @@ def propose_llm(
     meaning "the model named this id". Dressing a single categorical answer up as a calibrated
     score would be a lie the UI would then rank by.
     """
-    if line.speaker is Speaker.CANDIDATE or not looks_like_question(line.text):
+    if line.speaker is Speaker.CANDIDATE:
         return None
+    if not looks_like_question(line.text):
+        scored = index.score(line.text, line.lang or "")
+        if not passes_gate(line.text, scored[0][1] if scored else 0.0):
+            return None
     states = {q.id: q.state for q in index.questions}
     open_questions = [
         q
@@ -369,12 +399,18 @@ def propose_for_line(
     route: str,
     min_confidence: float,
     chat: object | None = None,
+    open_only: bool = True,
 ) -> Proposal | None:
-    """Single entry point used by the pipeline and the cockpit."""
+    """Single entry point used by the pipeline and the cockpit.
+
+    ``open_only=False`` (lexical only, #2378): score against every bank question whatever its
+    state — the answer-window anchor (``spans``) asks which question a line asks, including one
+    already marked asked. The model routes always propose open questions only.
+    """
     if route == "off":
         return None
     if route == "lexical" or chat is None:
-        return propose_lexical(line, line_index, index, min_confidence)
+        return propose_lexical(line, line_index, index, min_confidence, open_only=open_only)
     if route == "llm":
         return propose_llm(line, line_index, index, chat, min_confidence)
     if route == "hybrid":

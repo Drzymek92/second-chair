@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -90,8 +91,62 @@ def isolated_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return root
 
 
+REAL_CONFIG_DIR = Path.home() / ".config" / "second-chair"
+
+
+def config_dir_fingerprint(folder: Path) -> tuple | None:
+    """Entry names + mtimes + modes of ``folder`` (and its own) — NEVER a file's contents."""
+    if not folder.exists():
+        return None
+    st = folder.stat()
+    entries = sorted(
+        (e.name, e.stat(follow_symlinks=False).st_mtime_ns, e.stat(follow_symlinks=False).st_mode)
+        for e in os.scandir(folder)
+    )
+    return (st.st_mode, st.st_mtime_ns, tuple(entries))
+
+
+@pytest.fixture(autouse=True, scope="session")
+def real_config_dir_untouched():
+    """#2372: no test may create or change the real ~/.config/second-chair (it may hold the
+    user's real key). Compared by names + mtimes + modes before/after the whole suite."""
+    before = config_dir_fingerprint(REAL_CONFIG_DIR)
+    yield
+    after = config_dir_fingerprint(REAL_CONFIG_DIR)
+    assert after == before, "the test suite created or changed ~/.config/second-chair"
+
+
+@pytest.fixture(autouse=True)
+def isolated_config_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """#2372: SECOND_CHAIR_CONFIG_DIR → a fresh tmp folder per test (settings.json, keys.json)."""
+    folder = tmp_path / "sc-config"
+    monkeypatch.setenv("SECOND_CHAIR_CONFIG_DIR", str(folder))
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def no_local_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2381: `analyse` asks Ollama for the model's baked window and nvidia-smi for GPU users;
+    tests get "Ollama did not answer" and "no GPU users" unless they patch these themselves."""
+    from recruiter_copilot import cli, llm
+
+    monkeypatch.setattr(llm, "baked_context_tokens", lambda settings, timeout=5.0: (False, None))
+    monkeypatch.setattr(cli, "_gpu_mib_by_pid", lambda: {})
+    # G15: `info` / `analyse` ask /api/tags whether OLLAMA_MODEL is installed — "no answer" here
+    monkeypatch.setattr(cli, "installed_models", lambda settings, timeout=1.5: None)
+    # #2370: the Settings page's model picker asks Ollama (tags + show) and nvidia-smi
+    monkeypatch.setattr(llm, "ollama_models", lambda settings, **_kw: None)
+    monkeypatch.setattr(cli, "gpu_free_mib", lambda: None)
+
+
 @pytest.fixture(autouse=True)
 def no_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SI1: a test must never accidentally reach a cloud provider."""
-    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL"):
+    """SI1: a test must never accidentally reach a cloud provider. W3b: no run mode or
+    per-feature route leaks in from the shell either."""
+    from recruiter_copilot.config import FEATURE_NAMES, feature_env_vars
+
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "SECOND_CHAIR_MODE"):
         monkeypatch.delenv(var, raising=False)
+    for name in FEATURE_NAMES:
+        for var in feature_env_vars(name):
+            monkeypatch.delenv(var, raising=False)

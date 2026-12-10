@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="cands.doc_title">Second Chair candidates and reports</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/workspace.css">
+<script src="/static/i18n/catalogues.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/workspace.js"></script>
+</head>
+<body>
+<!-- W6a (#2371): interviews grouped by candidate across jobs (GET /api/candidates) -->
+<div id="topbar" data-topbar="candidates"></div>
+<header class="top">
+  <h1 data-i18n="cands.h1">Candidates &amp; reports</h1>
+  <div class="toolbar" id="display-host"></div>
+  <p class="disclosure" id="disclosure"></p>
+</header>
+<main class="page">
+  <p class="lead" data-i18n="cands.lead">Each candidate's interviews across jobs, with their reports. Interviews are grouped by the candidate's name.</p>
+  <div id="cands" class="stack" aria-live="polite"><p class="empty" data-i18n="common.loading">Loading…</p></div>
+</main>
+<script>
+"use strict";
+window.scI18n.apply();
+let DATA = null;
+const COLS = ["col.date", "col.job", "col.state", "col.reports"];
+
+// Naming rule (tests/test_workspace_pages.py): a value spliced into markup is escapeHtml(…)'d;
+// a helper that returns ready markup is named …Html.
+function reportsHtml(iv) {
+  if (!iv.reports.length) return '<span class="muted">' + escapeHtml(t("cands.no_report")) + '</span>';
+  return iv.reports.map((r) => '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">' +
+    escapeHtml(r.name) + '</a>').join("<br>");
+}
+function ivRowHtml(iv) {
+  return '<tr><td data-label="' + escapeHtml(t("col.date")) + '">' + escapeHtml(iv.date) + '</td>' +
+    '<td data-label="' + escapeHtml(t("col.job")) + '"><a href="' + escapeHtml(iv.job_url) + '">' + escapeHtml(iv.job_title) + '</a></td>' +
+    '<td data-label="' + escapeHtml(t("col.state")) + '"><span class="chip">' + escapeHtml(ivStateLabel(iv.state)) + '</span></td>' +
+    '<td data-label="' + escapeHtml(t("col.reports")) + '">' + reportsHtml(iv) + '</td></tr>';
+}
+function candidateHtml(c, i) {
+  const hid = escapeHtml("cand-" + i);
+  return '<section class="card" data-cand="' + escapeHtml(c.key) + '" aria-labelledby="' + hid + '">' +
+    '<div class="cand-head"><h2 id="' + hid + '">' + escapeHtml(c.name) + '</h2>' +
+    '<span class="meta">' + escapeHtml(t("count.interviews", { n: c.interviews.length })) + ' · ' +
+    escapeHtml(t("count.jobs", { n: c.jobs })) + ' · ' + escapeHtml(t("count.reports", { n: c.reports })) + '</span></div>' +
+    '<table class="iv"><thead><tr>' + COLS.map((k) => '<th scope="col">' + escapeHtml(t(k)) + '</th>').join("") +
+    '</tr></thead><tbody>' + c.interviews.map(ivRowHtml).join("") + '</tbody></table></section>';
+}
+
+function render() {
+  const host = document.getElementById("cands");
+  document.getElementById("disclosure").textContent = disclosureText(DATA.disclosure);
+  if (!DATA.candidates.length) {
+    host.innerHTML = '<p class="empty">' + escapeHtml(t("cands.empty")) + '</p>';
+    return;
+  }
+  host.innerHTML = DATA.candidates.map(candidateHtml).join("");
+}
+
+async function refresh() {
+  try {
+    DATA = await api("GET", "/api/workspace/candidates");
+  } catch (e) {
+    document.getElementById("cands").innerHTML = '<p class="status err">' + escapeHtml(errText(e)) + '</p>';
+    return;
+  }
+  render();
+}
+
+window.scI18n.onChange(() => { if (DATA) render(); });
+mountDisplayControl(document.getElementById("display-host"));
+refresh();
+</script>
+</body>
+</html>

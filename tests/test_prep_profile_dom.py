@@ -21,7 +21,7 @@ from test_prep import CV, OFFER
 from test_workspace_app import BASE
 
 from recruiter_copilot import ui_i18n
-from recruiter_copilot.config import Settings
+from recruiter_copilot.config import DEFAULT_ANALYSER_MODEL, Settings
 from recruiter_copilot.workspace_app import create_workspace_app
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -101,15 +101,17 @@ def test_no_key_no_picker(browser, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("locale,lang", [("en-US", "en"), ("pl-PL", "pl")])
 def test_picker_tick_and_line_follow_the_choice(browser, tmp_path: Path, locale, lang) -> None:
-    settings = Settings(openai_api_key="dummy-key-w31-not-real", prep_chat_model="big")
+    # W3b: the cloud "Draft with" choice exists in mix / cloud mode only (a key alone: none)
+    settings = Settings(openai_api_key="dummy-key-w31-not-real", prep_chat_model="big", mode="mix")
     client, slug = _client(tmp_path / "ws", settings)
     ctx, page, errors = open_job(browser, client, slug, locale)
-    api = {"provider": "openai-compatible", "model": "big", "local": "qwen3:14b"}
+    local = DEFAULT_ANALYSER_MODEL  # the local model follows OLLAMA_MODEL (#2381: qwen3-16k:14b)
+    api = {"provider": "openai-compatible", "model": "big", "local": local}
     try:
         assert "dummy-key" not in page.content()
         gen, prep_line = page.locator("#si1-gen"), page.locator("#si1-prep")
         assert page.locator("#dw-gen .draft-with").count() == 1
-        assert gen.inner_text() == expected(lang, "dw.line_local", model="qwen3:14b")
+        assert gen.inner_text() == expected(lang, "dw.line_local", model=local)
         page.check('#dw-gen input[value="api"]')
         assert gen.inner_text() == expected(lang, "dw.line_job", **api)
         assert page.locator("#dw-gen [data-dw-send]").count() == 0  # no CV in a job draft
@@ -127,7 +129,7 @@ def test_picker_tick_and_line_follow_the_choice(browser, tmp_path: Path, locale,
         assert prep_line.inner_text() == expected(lang, "dw.line_job_cv", **api)
         page.check('#dw-prep input[value="local"]')
         assert page.locator("#dw-prep [data-dw-send]").count() == 0
-        assert prep_line.inner_text() == expected(lang, "dw.line_local", model="qwen3:14b")
+        assert prep_line.inner_text() == expected(lang, "dw.line_local", model=local)
         assert not errors, errors
     finally:
         ctx.close()
@@ -139,7 +141,7 @@ def test_unreachable_local_model_hint_and_cv_tick_label(
 ) -> None:
     """#2048 F2: API picked + a CV + no tick + the local model not answering → a hint that the
     CV questions need the tick (or the local model); the tick names what goes (the CV)."""
-    settings = Settings(openai_api_key="dummy-key-w34-not-real")
+    settings = Settings(openai_api_key="dummy-key-w34-not-real", mode="mix")  # W3b: mix
     client, slug = _client(tmp_path / "ws", settings, local_up=False)
     ctx, page, errors = open_job(browser, client, slug, locale)
     hint = page.locator("#dw-prep .dw-hint")
